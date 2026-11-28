@@ -32,7 +32,7 @@ sampled. `n/a` = not measurable on this platform (Linux/macOS have no
 shared-residency counter). Mark an entry `Spill = $true` in the script, or
 pass `-SpillProbe` to sample every entry.
 
-- **Last run:** 2026-11-22 16:00 — tier **partial (11 of 23: llama32, gemma, gemma2, phi3, mistral7b, qwen3, qwen25coder, starcoder2, deepseek, bidirectional, patchat)**
+- **Last run:** 2026-11-28 19:01 — tier **partial (1 of 23: othello-fused)**
 - **Toolchain:** rustc 1.100.0 (0ef1bc386 2026-11-09)
 - **GPU:** NVIDIA GeForce RTX 5060 Ti, driver 610.88
 
@@ -60,4 +60,4 @@ pass `-SpillProbe` to sample every entry.
 | rwkv6 + rwkv7 | RWKV v6-Finch-1B6; RWKV7-Goose-1.5B | CPU+GPU | 2026-11-22 | 4m19s | — | ✅ PASS |
 | anacrousis (28x15 matrix) | meta-llama/Llama-3.2-1B (gated) | GPU | 2026-09-21 | 11m37s ⚠️ | none | ✅ PASS |
 | patch_at (CUDA offset-view guard) | (none - OthelloGpt::init from a seed) | GPU | 2026-11-22 | 1m31s | — | ✅ PASS |
-| othello (fused-attn) | Othello fixtures (OTHELLO_MDLM_FIXTURES) | CPU+GPU | 2026-11-22 | 1m43s | — | ✅ PASS |
+| othello (fused-attn) | Othello fixtures (OTHELLO_MDLM_FIXTURES) | CPU+GPU | 2026-11-28 | 1m54s | — | ✅ PASS |

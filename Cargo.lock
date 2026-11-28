@@ -365,9 +365,9 @@ dependencies = [
 
 [[package]]
 name = "candle-fused-attn"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e87961aa5a14a96ff4dc1c857cbd68d5073a32133709cafa736b51d638ce86b6"
+checksum = "397128e043ffcb0a5a443f7a05b4567c0f1ba778da6ae875b81bb7fdc84e8a76"
 dependencies = [
  "candle-core",
  "cudaforge",

@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   backend; the existing backends do not fire it yet.
 - **`Activation::Relu`**, `max(0, x)`, also wired into `GenericTransformer`'s MLP.
 
+### Changed
+
+- **`fused-attn` now depends on candle-fused-attn 0.5** (was 0.4; a 0.x minor, so `"0.4"` did not
+  accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
+  empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and
+  MSRV 1.94, below candle-mi's 1.95.
+
 ### Fixed
 
 - **A `HuggingFace` config with `hidden_act: "relu"` ran with `SiLU`.** The activation parser fell
