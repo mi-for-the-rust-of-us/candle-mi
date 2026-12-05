@@ -1544,9 +1544,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hf-fetch-model"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbeba36dda8e20dd26f99dc1f594e4994212f96b9bdc92ad002fae3032dce692"
+checksum = "e72cda3411bca2c8bd0ee6a3e399354a21be986574571a00ac3add3e0a3815dc"
 dependencies = [
  "anamnesis",
  "dirs 7.0.0",
