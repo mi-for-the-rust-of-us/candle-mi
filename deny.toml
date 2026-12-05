@@ -17,6 +17,10 @@ all-features = true
 # To accept one deliberately, add it to `ignore` with the reason, e.g.
 # `{ id = "RUSTSEC-0000-0000", reason = "..." }`.
 yanked = "deny"
+# cargo-deny 0.22.0 narrowed this default from "all" to "workspace", which
+# reports an unmaintained crate only when the workspace depends on it directly.
+# "all" keeps the promise above for transitive dependencies too.
+unmaintained = "all"
 ignore = [
     # `paste` is archived upstream; it reaches us only as a build-time macro
     # dependency of candle's `gemm`, with no replacement until candle moves.
