@@ -117,7 +117,11 @@ tracing = "0.1"
 # last being certificate verification that may accept distrusted
 # intermediates). Cargo never reads a dependency's `Cargo.lock`, so only this
 # requirement reaches whoever depends on candle-mi. No API change, no MSRV change.
-hf-fetch-model = { version = "0.13.1", features = ["indicatif"] }
+# 0.14.0 likewise floors `serde_json` at ^1.0.157 (RUSTSEC-2026-0649), which
+# moves this crate's own lockfile off 1.0.154; its other changes (`cache move
+# --relink`, links that name the volume, `status --strict`) are additive and
+# unused here. No MSRV change.
+hf-fetch-model = { version = "0.14.0", features = ["indicatif"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # Optional: process RAM + GPU VRAM measurement, delegated to the standalone
