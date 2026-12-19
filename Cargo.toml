@@ -121,7 +121,11 @@ tracing = "0.1"
 # moves this crate's own lockfile off 1.0.154; its other changes (`cache move
 # --relink`, links that name the volume, `status --strict`) are additive and
 # unused here. No MSRV change.
-hf-fetch-model = { version = "0.14.0", features = ["indicatif"] }
+# 0.14.1 raises its `rustls` floor to ^0.23.49, whose `aws-lc-rs` provider
+# offers the post-quantum hybrid `X25519MLKEM768` first (0.23.47 offered it
+# last); the floor, not a feature, is what makes that reach this crate's users.
+# No API change, no MSRV change (`rustls` 0.23.49 needs Rust 1.71).
+hf-fetch-model = { version = "0.14.1", features = ["indicatif"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # Optional: process RAM + GPU VRAM measurement, delegated to the standalone

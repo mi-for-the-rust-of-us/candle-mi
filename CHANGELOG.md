@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
   empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and
   MSRV 1.94, below candle-mi's 1.95.
+- **`hf-fetch-model` 0.14.0 -> 0.14.1: model downloads offer post-quantum key exchange first.**
+  hf-fetch-model 0.14.1 requires `rustls` ^0.23.49, whose `aws-lc-rs` provider puts the hybrid
+  `X25519MLKEM768` (`X25519` plus ML-KEM-768) ahead of the classical groups; this lockfile had
+  `rustls` 0.23.46, which offered it last. candle-mi has one TLS stack, `rustls` through `reqwest`
+  on the download path (`hf-fetch-model`, `hf-hub`, `hf-xet`), so every HTTPS connection it makes
+  gets the new order, and the floor reaches whoever depends on candle-mi. The lockfile moves
+  `hf-fetch-model` and `rustls` only; no API change, no MSRV change.
 
 ### Fixed
 
