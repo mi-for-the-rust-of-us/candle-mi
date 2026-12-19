@@ -138,6 +138,10 @@ gh release create vX.Y.Z --title "..." --notes-file <f> --verify-tag --latest
 GitHub Releases are for real `vMAJOR.MINOR.PATCH` tags only, mirroring the
 publish trigger.
 
+### 9. Update the organization pages
+
+**Update the organization pages if this release changed what they say.** The [profile and roadmap](https://github.com/mi-for-the-rust-of-us/.github) describe each crate by hand: what it does, a figure or two, what it plans next. Versions and MSRVs need nothing: they are crates.io badges. If anything else changed, open a pull request on `.github` once the crate is live. Its drift check (1st and 15th of each month) catches only what a script can see, such as a repository the pages do not name or a miscount.
+
 ## Why each gate exists
 
 - **Step 1, `resurrect.ps1`**, is the only thing that says anything about
