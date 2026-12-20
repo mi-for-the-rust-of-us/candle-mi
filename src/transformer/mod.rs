@@ -19,11 +19,11 @@ pub(crate) mod rope;
 use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder};
 
+use crate::ForwardMasks;
 use crate::backend::{self, MIBackend};
 use crate::config::TransformerConfig;
 use crate::error::Result;
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
-use crate::util::masks::ForwardMasks;
 
 use self::attention::Attention;
 use self::mlp::Mlp;

@@ -37,11 +37,11 @@ use std::collections::{BTreeSet, HashMap};
 use candle_core::{D, DType, Device, Module, Tensor};
 use candle_nn::{Embedding, LayerNorm, Linear, RmsNorm, VarBuilder};
 
+use crate::ForwardMasks;
 use crate::backend::MIBackend;
 use crate::config::{Activation, NormType};
 use crate::error::{MIError, Result};
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
-use crate::util::masks::ForwardMasks;
 
 // ---------------------------------------------------------------------------
 // Config

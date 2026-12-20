@@ -27,9 +27,9 @@
 //! - [`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache)
 //!   opts one forward pass out of the caches (neither read nor filled).
 //!
-//! Within one forward pass of a built-in backbone, every layer shares one mask
-//! of each kind, held by the pass (`ForwardMasks`) for its duration, whether
-//! or not the caches are used.
+//! Within one forward pass, every layer shares one mask of each kind, held by
+//! the pass ([`ForwardMasks`]) for its duration, whether or not the caches are
+//! used. The built-in backbones use it, and so can a custom backend.
 //!
 //! None of them changes a mask value, so none of them changes a forward's
 //! output.
@@ -312,7 +312,34 @@ pub fn build_sliding_window_mask(
 /// A request that differs from the held mask (another device or dtype, or for
 /// the sliding-window mask another window) builds a fresh mask for that
 /// request rather than return a mismatched one.
-#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+///
+/// The built-in backbones all use it. A custom
+/// [`MIBackend`](crate::MIBackend) uses it the same way to honor
+/// [`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache)
+/// without building its own masks.
+///
+/// It lives for one forward pass: create it from that pass's
+/// [`HookSpec`](crate::HookSpec) and drop it with the pass. It is `Send` but
+/// not `Sync` (its cells are filled through `&self`), so one pass's layers
+/// share it on one thread.
+///
+/// # Example
+///
+/// ```
+/// use candle_core::{DType, Device};
+/// use candle_mi::{ForwardMasks, HookSpec};
+///
+/// let hooks = HookSpec::new();
+/// let masks = ForwardMasks::new(4, &hooks);
+/// let device = Device::Cpu;
+///
+/// let layer_0 = masks.causal(&device, DType::F32)?;
+/// let layer_1 = masks.causal(&device, DType::F32)?;
+/// assert_eq!(layer_0.dims(), &[1, 1, 4, 4]);
+/// // Every layer gets the same tensor, built once.
+/// assert_eq!(layer_0.id(), layer_1.id());
+/// # Ok::<(), candle_mi::MIError>(())
+/// ```
 #[derive(Debug)]
 pub struct ForwardMasks {
     /// Sequence length of the forward pass (both mask dimensions).
@@ -322,36 +349,31 @@ pub struct ForwardMasks {
     /// The causal mask, once built.
     causal: std::cell::OnceCell<Tensor>,
     /// The bidirectional (all-zeros) mask, once built.
-    #[cfg(feature = "transformer")]
     bidirectional: std::cell::OnceCell<Tensor>,
     /// The sliding-window mask, once built.
-    #[cfg(feature = "transformer")]
     sliding_window: std::cell::OnceCell<Tensor>,
     /// The window the held sliding-window mask was built for.
-    #[cfg(feature = "transformer")]
     window: std::cell::OnceCell<usize>,
 }
 
-#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
 impl ForwardMasks {
     /// Masks for a forward pass over `seq_len` positions, honoring the
-    /// mask-cache setting of `hooks`.
+    /// mask-cache setting of `hooks`
+    /// ([`HookSpec::uses_mask_cache`](crate::HookSpec::uses_mask_cache)).
+    /// Builds nothing until a mask is requested.
     #[must_use]
     pub const fn new(seq_len: usize, hooks: &crate::HookSpec) -> Self {
         Self {
             seq_len,
             use_cache: hooks.uses_mask_cache(),
             causal: std::cell::OnceCell::new(),
-            #[cfg(feature = "transformer")]
             bidirectional: std::cell::OnceCell::new(),
-            #[cfg(feature = "transformer")]
             sliding_window: std::cell::OnceCell::new(),
-            #[cfg(feature = "transformer")]
             window: std::cell::OnceCell::new(),
         }
     }
 
-    /// The causal mask of this pass.
+    /// The causal mask of this pass (see [`create_causal_mask`]).
     ///
     /// # Shapes
     ///
@@ -373,7 +395,8 @@ impl ForwardMasks {
         })
     }
 
-    /// The bidirectional (all-zeros) mask of this pass.
+    /// The bidirectional (all-zeros) mask of this pass (see
+    /// [`create_bidirectional_mask`]).
     ///
     /// # Shapes
     ///
@@ -383,7 +406,6 @@ impl ForwardMasks {
     ///
     /// Returns [`MIError::Model`] if tensor creation fails.
     /// Returns [`MIError::Hook`] if the cache lock is poisoned.
-    #[cfg(feature = "transformer")]
     pub fn bidirectional(&self, device: &Device, dtype: DType) -> Result<Tensor> {
         let seq_len = self.seq_len;
         held(&self.bidirectional, device, dtype, || {
@@ -409,7 +431,6 @@ impl ForwardMasks {
     /// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
     /// Returns [`MIError::Model`] if tensor creation fails.
     /// Returns [`MIError::Hook`] if the cache lock is poisoned.
-    #[cfg(feature = "transformer")]
     pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
         let seq_len = self.seq_len;
         let build = || {
@@ -430,7 +451,6 @@ impl ForwardMasks {
 ///
 /// If the held mask is on another device or in another dtype, build a fresh
 /// one for this request without replacing the held one.
-#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
 fn held(
     cell: &std::cell::OnceCell<Tensor>,
     device: &Device,
@@ -652,7 +672,6 @@ pub fn mask_cache_capacity() -> Result<usize> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
     use crate::hooks::HookSpec;
 
     #[test]
@@ -960,7 +979,6 @@ mod tests {
 
     /// Whether the process-wide causal cache holds a CPU `F32` mask of
     /// length `seq_len`.
-    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
     fn causal_cache_holds(seq_len: usize) -> bool {
         lock_cache(&CAUSAL_MASK_CACHE)
             .unwrap()
@@ -970,7 +988,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    fn forward_masks_are_send() {
+        // The public docs promise `Send` (a pass may move to another thread).
+        const fn assert_send<T: Send>() {}
+        assert_send::<ForwardMasks>();
+    }
+
+    #[test]
     fn forward_masks_share_one_mask_across_layers() {
         for use_cache in [true, false] {
             let mut hooks = HookSpec::new();
@@ -990,7 +1014,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
     fn forward_masks_without_cache_leave_the_cache_untouched() {
         // A length no other test uses, so no parallel test can insert it.
         let seq_len = 977;
@@ -1003,7 +1026,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
     fn forward_masks_rebuild_for_another_dtype() {
         let mut hooks = HookSpec::new();
         hooks.without_mask_cache();
@@ -1018,7 +1040,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "transformer")]
     fn forward_masks_rebuild_for_another_window() {
         let masks = ForwardMasks::new(4, &HookSpec::new());
         let narrow = masks.sliding_window(1, &Device::Cpu, DType::F32).unwrap();

@@ -31,10 +31,10 @@ use candle_core::{D, DType, Device, Module, Tensor, Var};
 use candle_nn::{Embedding, LayerNorm, Linear, VarBuilder, VarMap};
 use serde_json::Value;
 
+use crate::ForwardMasks;
 use crate::backend::MIBackend;
 use crate::error::{MIError, Result};
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
-use crate::util::masks::ForwardMasks;
 
 // ---------------------------------------------------------------------------
 // Config
