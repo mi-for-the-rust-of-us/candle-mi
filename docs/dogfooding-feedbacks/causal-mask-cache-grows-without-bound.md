@@ -1,4 +1,8 @@
-> **Status: ASKED** (2026-12-20), from the canvas leg of askesis.
+> **Status: IMPLEMENTED** (2026-12-20), on branch `mask-cache-bound`; unreleased, ships with
+> v0.2.4. Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
+> (`set_mask_cache_capacity`, `mask_cache_capacity`), `HookSpec::without_mask_cache()` keeps a
+> forward out of the cache, and the docs say so. Ask 4 (masks built on the device, caching the
+> sliding-window mask) is deferred. See the Closure below and `design/mask-cache-bound.md`.
 
 # The causal-mask cache grows without bound: a variable-length reader adds 10 GiB of VRAM in 3,000 rows
 
@@ -225,3 +229,36 @@ Ask 1 matters most: it is the only one that fixes the leak without the caller do
 - **The masks' predicted size:** over the distinct lengths `L` among the first N rows of `B_canon`,
   sum `4 * L * L` bytes (one `f32` mask `[1, 1, L, L]` each): 876 lengths and 6.2 GiB at
   N = 3,000, 5.0 GiB at N = 2,000.
+
+## Closure (December 20, 2026)
+
+What shipped, on branch `mask-cache-bound` (`design/mask-cache-bound.md`):
+
+- **Ask 1, the bound.** Each mask cache (causal, bidirectional) is a least-recently-used cache of
+  `DEFAULT_MASK_CACHE_CAPACITY` (8) masks. `set_mask_cache_capacity(entries)` changes it (`0`
+  disables caching) and `mask_cache_capacity()` reads it. At L = 2,600 in `f32`, 8 masks are at
+  most ~216 MB, against the 6.2 GiB of masks this report measured at row 3,000.
+- **Ask 2, the opt-out.** `HookSpec::without_mask_cache()`, per call, so it reaches every backbone
+  through `forward`, `MIModel` included. A per-model setter would not have reached a
+  `Box<dyn MIBackend>`.
+- **Ask 3, the docs.** `create_causal_mask`, `create_bidirectional_mask`, `clear_mask_caches`, the
+  module doc, `HOOKS.md` ("Attention Masks and the Mask Cache") and `BACKENDS.md` ("Attention
+  Masks") now say the cache is bounded and how to control it.
+- **Deferred: Ask 4.** Masks are still built on the host and uploaded, and the sliding-window mask
+  is still never globally cached.
+
+Found on the way: the cache was also what let the layers of one forward share one mask, so a bound
+of 0 (or an opt-out) would have rebuilt the mask once per layer, as this report's Ask 1 warned.
+Each forward pass of `GenericTransformer`, `OthelloGpt` and `PlainTransformer` now holds its own
+masks and hands the same tensor to every layer, built only on first use, so `OthelloGpt`'s fused
+path still builds none. As a side effect, `GenericTransformer` builds its sliding-window mask once
+per pass instead of once per sliding layer.
+
+On the unexplained ~40 %: candle-mi already has `candle_mi::sync_and_trim_gpu` (`memory` + `cuda`
+features), which synchronizes the device and calls `cuMemPoolTrimTo(pool, 0)`; its doc describes
+the same monotonic pool growth over forwards of varying sizes. Calling it every N rows of the
+pre-fix probe is a third way to settle the hypothesis above, next to clearing the cache every N
+rows and reading the pool's used and reserved attributes.
+
+To confirm on the reader's side: the `--forward-only nohooks` probe on this branch, without
+`forget_masks()`, should stay near the model plus the 8 largest masks of set B.

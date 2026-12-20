@@ -22,6 +22,8 @@
   - [Interventions](#interventions)
   - [Combining Captures and Interventions](#combining-captures-and-interventions)
   - [Merging Specs](#merging-specs)
+  - [Query Methods](#query-methods)
+  - [Attention Masks and the Mask Cache](#attention-masks-and-the-mask-cache)
 - [HookCache: Retrieving Results](#hookcache-retrieving-results)
   - [Enumerating What Was Captured](#enumerating-what-was-captured)
 - [Intervention Types](#intervention-types)
@@ -407,6 +409,9 @@ combined.extend(&capture_spec);
 combined.extend(&intervention_spec);
 ```
 
+`extend()` carries the state specs and the mask-cache opt-out (below) as well
+as captures and interventions.
+
 ### Query Methods
 
 | Method | Returns |
@@ -417,6 +422,34 @@ combined.extend(&intervention_spec);
 | `captures()` | Iterator over the requested hook points (arbitrary order) |
 | `is_captured(&hook)` | Whether a specific hook point will be captured |
 | `has_intervention_at(&hook)` | Whether any intervention targets a hook point |
+| `uses_mask_cache()` | `false` if `without_mask_cache()` was called |
+
+### Attention Masks and the Mask Cache
+
+Attention masks are `[1, 1, seq_len, seq_len]`, so `4 * seq_len * seq_len`
+bytes in `F32` (27 MB at `seq_len` = 2600). Each forward pass of a built-in
+backbone builds its mask once and shares it across all its layers. Across
+forward passes, masks are kept in a process-wide cache that is **bounded**:
+the 8 most recently used masks of each kind (causal, bidirectional), so a
+loop whose sequence lengths vary holds at most 8 masks, not one per length.
+
+Three controls, none of which changes a value:
+
+```rust
+// Keep this forward out of the cache (neither read nor filled).
+let mut hooks = HookSpec::new();
+hooks.without_mask_cache();
+
+// Change the process-wide bound (0 disables caching), or read it.
+candle_mi::set_mask_cache_capacity(2)?;
+let capacity = candle_mi::mask_cache_capacity()?;
+
+// Free every cached mask at once, e.g. before a memory measurement.
+candle_mi::clear_mask_caches()?;
+```
+
+`without_mask_cache()` is not counted by `is_empty()`: it captures and
+changes nothing, so the zero-overhead guarantee below still applies.
 
 ---
 
