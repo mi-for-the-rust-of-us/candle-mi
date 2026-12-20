@@ -2,16 +2,18 @@
 
 //! Shared attention mask utilities for candle-mi.
 //!
-//! Provides cached causal and bidirectional masks, and generation masks, used
-//! across all model backends.
+//! Provides cached causal, sliding-window and bidirectional masks, and
+//! generation masks, used across all model backends. Every mask is built on
+//! its device by tensor kernels, not as a host buffer uploaded to it.
 //!
 //! ## Caching Strategy
 //!
 //! A mask is `[1, 1, seq_len, seq_len]`, so `4 * seq_len * seq_len` bytes in
 //! `F32` (16 MB at `seq_len` = 2048, 27 MB at 2600). Rebuilding it on every
 //! forward pass is wasteful, so causal and bidirectional masks are cached by
-//! `(seq_len, device_location, dtype)`, one cache per kind. A hit is a shallow
-//! clone (an `Arc` bump, no data copy).
+//! `(seq_len, device_location, dtype)` and sliding-window masks by
+//! `(seq_len, window, device_location, dtype)`, one cache per kind. A hit is a
+//! shallow clone (an `Arc` bump, no data copy).
 //!
 //! Each cache is **bounded**: it keeps at most [`mask_cache_capacity`] masks
 //! (default [`DEFAULT_MASK_CACHE_CAPACITY`]) and evicts the least recently used
@@ -21,7 +23,7 @@
 //!
 //! Three controls:
 //! - [`set_mask_cache_capacity`] changes the bound; `0` disables caching.
-//! - [`clear_mask_caches`] empties both caches.
+//! - [`clear_mask_caches`] empties the three caches.
 //! - [`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache)
 //!   opts one forward pass out of the caches (neither read nor filled).
 //!
@@ -45,26 +47,31 @@ use crate::error::{MIError, Result};
 /// variable-length reader to at most this many masks per cache.
 pub const DEFAULT_MASK_CACHE_CAPACITY: usize = 8;
 
-/// Cache key: `(seq_len, device_location, dtype)`.
+/// Key of the causal and bidirectional caches:
+/// `(seq_len, device_location, dtype)`.
 ///
 /// `DeviceLocation` rather than `Device`, so that masks on different GPUs are
 /// cached independently.
 type MaskKey = (usize, DeviceLocation, DType);
 
-/// A small least-recently-used cache of masks.
+/// Key of the sliding-window cache:
+/// `(seq_len, window, device_location, dtype)`.
+type WindowMaskKey = (usize, usize, DeviceLocation, DType);
+
+/// A small least-recently-used cache of masks, keyed by `K`.
 ///
 /// A linear scan over a `VecDeque` (most recently used at the back): at the
 /// default capacity of 8 entries this is cheaper than hashing, and it needs no
 /// dependency.
 #[derive(Debug)]
-struct MaskLru {
+struct MaskLru<K> {
     /// Maximum number of masks kept; `0` keeps none.
     capacity: usize,
     /// Cached masks, least recently used at the front.
-    entries: VecDeque<(MaskKey, Tensor)>,
+    entries: VecDeque<(K, Tensor)>,
 }
 
-impl MaskLru {
+impl<K: PartialEq> MaskLru<K> {
     /// An empty cache holding at most `capacity` masks.
     const fn new(capacity: usize) -> Self {
         Self {
@@ -74,7 +81,7 @@ impl MaskLru {
     }
 
     /// The cached mask for `key`, marked as the most recently used.
-    fn get(&mut self, key: &MaskKey) -> Option<Tensor> {
+    fn get(&mut self, key: &K) -> Option<Tensor> {
         let position = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(position)?;
         let mask = entry.1.clone(); // Shallow clone (Arc bump, no data copy)
@@ -84,7 +91,7 @@ impl MaskLru {
 
     /// Store `mask` under `key` as the most recently used, evicting the least
     /// recently used masks past the capacity. Stores nothing at capacity `0`.
-    fn insert(&mut self, key: MaskKey, mask: Tensor) {
+    fn insert(&mut self, key: K, mask: Tensor) {
         if self.capacity == 0 {
             return;
         }
@@ -115,16 +122,25 @@ impl MaskLru {
 }
 
 /// Cache of causal masks (see the module's "Caching Strategy").
-static CAUSAL_MASK_CACHE: Mutex<MaskLru> = Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
+static CAUSAL_MASK_CACHE: Mutex<MaskLru<MaskKey>> =
+    Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
 
 /// Cache of bidirectional (all-zeros) masks, keyed identically to the causal
 /// cache. Bidirectional masks share the causal masks' key shape but never the
 /// same values, so they live in a separate cache.
-static BIDIRECTIONAL_MASK_CACHE: Mutex<MaskLru> =
+static BIDIRECTIONAL_MASK_CACHE: Mutex<MaskLru<MaskKey>> =
+    Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
+
+/// Cache of sliding-window causal masks, keyed by the window as well. A
+/// sliding-window model has one window, so a fixed-width caller still holds
+/// one mask here.
+static SLIDING_WINDOW_MASK_CACHE: Mutex<MaskLru<WindowMaskKey>> =
     Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
 
 /// Acquire a mask cache lock, mapping poison errors to [`MIError`].
-fn lock_cache(cache: &'static Mutex<MaskLru>) -> Result<std::sync::MutexGuard<'static, MaskLru>> {
+fn lock_cache<K>(
+    cache: &'static Mutex<MaskLru<K>>,
+) -> Result<std::sync::MutexGuard<'static, MaskLru<K>>> {
     cache
         .lock()
         .map_err(|e| MIError::Hook(format!("mask cache lock poisoned: {e}")))
@@ -135,9 +151,9 @@ fn lock_cache(cache: &'static Mutex<MaskLru>) -> Result<std::sync::MutexGuard<'s
 /// The lock is not held while `build` runs, so two threads missing on the same
 /// key may both build it; both results are identical and the second insert
 /// replaces the first.
-fn cached_mask(
-    cache: &'static Mutex<MaskLru>,
-    key: MaskKey,
+fn cached_mask<K: PartialEq>(
+    cache: &'static Mutex<MaskLru<K>>,
+    key: K,
     build: impl FnOnce() -> Result<Tensor>,
 ) -> Result<Tensor> {
     // The guard is a temporary of this statement, so the lock is released
@@ -261,7 +277,7 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
 }
 
 /// Build a sliding-window causal mask on the device, without consulting or
-/// filling the cache.
+/// filling the cache (see [`create_sliding_window_mask`]).
 ///
 /// Position `i` attends to `j` when `j <= i` and `i - j <= window`; every
 /// other entry is `-inf`.
@@ -274,7 +290,6 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
 ///
 /// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
-#[cfg(feature = "transformer")]
 pub fn build_sliding_window_mask(
     seq_len: usize,
     window: usize,
@@ -309,7 +324,7 @@ pub struct ForwardMasks {
     /// The bidirectional (all-zeros) mask, once built.
     #[cfg(feature = "transformer")]
     bidirectional: std::cell::OnceCell<Tensor>,
-    /// The sliding-window mask, once built (never globally cached).
+    /// The sliding-window mask, once built.
     #[cfg(feature = "transformer")]
     sliding_window: std::cell::OnceCell<Tensor>,
     /// The window the held sliding-window mask was built for.
@@ -381,9 +396,9 @@ impl ForwardMasks {
     }
 
     /// The sliding-window causal mask of this pass (see
-    /// `build_sliding_window_mask`). Never globally cached; built once per
-    /// pass. A model has one window, so one held mask serves every sliding
-    /// layer; a request for another window builds a fresh mask instead.
+    /// [`create_sliding_window_mask`]). A model has one window, so one held
+    /// mask serves every sliding layer; a request for another window builds a
+    /// fresh mask instead (through the cache unless the pass opted out).
     ///
     /// # Shapes
     ///
@@ -393,10 +408,17 @@ impl ForwardMasks {
     ///
     /// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
     /// Returns [`MIError::Model`] if tensor creation fails.
+    /// Returns [`MIError::Hook`] if the cache lock is poisoned.
     #[cfg(feature = "transformer")]
     pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
         let seq_len = self.seq_len;
-        let build = || build_sliding_window_mask(seq_len, window, device, dtype);
+        let build = || {
+            if self.use_cache {
+                create_sliding_window_mask(seq_len, window, device, dtype)
+            } else {
+                build_sliding_window_mask(seq_len, window, device, dtype)
+            }
+        };
         if *self.window.get_or_init(|| window) != window {
             return build();
         }
@@ -487,6 +509,52 @@ pub fn create_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) 
     )
 }
 
+/// Create or retrieve a cached **sliding-window** causal mask.
+///
+/// Returns a tensor of shape `[1, 1, seq_len, seq_len]` where position `i`
+/// may attend to position `j` when `j <= i` and `i - j <= window`:
+/// - `0.0` for positions that can attend
+/// - `-inf` for every other position
+///
+/// A `window` of `seq_len - 1` or more gives the causal mask. Used by the
+/// sliding-window attention layers of Mistral, Gemma 2 and similar models.
+///
+/// The mask is cached by `(seq_len, window, device_location, dtype)` in a
+/// third bounded least-recently-used cache, under the same controls as the
+/// causal cache ([`set_mask_cache_capacity`], [`clear_mask_caches`]).
+///
+/// # Shapes
+///
+/// - returns: `[1, 1, seq_len, seq_len]`
+///
+/// # Example
+///
+/// For `seq_len` = 4 and `window` = 1, the mask looks like:
+/// ```text
+/// [[[[   0, -inf, -inf, -inf],
+///    [   0,    0, -inf, -inf],
+///    [-inf,    0,    0, -inf],
+///    [-inf, -inf,    0,    0]]]]
+/// ```
+///
+/// # Errors
+///
+/// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
+/// Returns [`MIError::Model`] if tensor creation fails.
+/// Returns [`MIError::Hook`] if the cache lock is poisoned.
+pub fn create_sliding_window_mask(
+    seq_len: usize,
+    window: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    cached_mask(
+        &SLIDING_WINDOW_MASK_CACHE,
+        (seq_len, window, device.location(), dtype),
+        || build_sliding_window_mask(seq_len, window, device, dtype),
+    )
+}
+
 /// Create a causal mask for generation with KV-cache.
 ///
 /// During generation with cache:
@@ -531,7 +599,7 @@ pub fn create_generation_mask(
     build_band_mask(new_seq_len, total_seq_len, start_pos, None, device, dtype)
 }
 
-/// Clear all cached masks (causal and bidirectional).
+/// Clear all cached masks (causal, sliding-window and bidirectional).
 ///
 /// The capacity is unchanged. Masks are rebuilt on demand with the same
 /// values, so clearing never changes a forward's output. With the caches
@@ -543,11 +611,13 @@ pub fn create_generation_mask(
 /// Returns [`MIError::Hook`] if a cache lock is poisoned.
 pub fn clear_mask_caches() -> Result<()> {
     lock_cache(&CAUSAL_MASK_CACHE)?.clear();
+    lock_cache(&SLIDING_WINDOW_MASK_CACHE)?.clear();
     lock_cache(&BIDIRECTIONAL_MASK_CACHE)?.clear();
     Ok(())
 }
 
-/// Set the capacity of each mask cache (causal and bidirectional), in masks.
+/// Set the capacity of each mask cache (causal, sliding-window and
+/// bidirectional), in masks.
 ///
 /// Past the capacity, the least recently used mask is evicted. Lowering the
 /// capacity evicts at once; `0` disables caching (every mask is rebuilt on
@@ -560,6 +630,7 @@ pub fn clear_mask_caches() -> Result<()> {
 /// Returns [`MIError::Hook`] if a cache lock is poisoned.
 pub fn set_mask_cache_capacity(entries: usize) -> Result<()> {
     lock_cache(&CAUSAL_MASK_CACHE)?.set_capacity(entries);
+    lock_cache(&SLIDING_WINDOW_MASK_CACHE)?.set_capacity(entries);
     lock_cache(&BIDIRECTIONAL_MASK_CACHE)?.set_capacity(entries);
     Ok(())
 }
@@ -683,7 +754,6 @@ mod tests {
     }
 
     /// Host reference: the sliding-window mask as built before.
-    #[cfg(feature = "transformer")]
     fn host_sliding(seq_len: usize, window: usize, device: &Device, dtype: DType) -> Tensor {
         let mask: Vec<f32> = (0..seq_len)
             .flat_map(|i| {
@@ -759,7 +829,6 @@ mod tests {
                 let what = format!("causal L={seq_len} {dtype:?}");
                 let device_built = build_causal_mask(seq_len, device, dtype).unwrap();
                 assert_same_mask(&device_built, &host_causal(seq_len, device, dtype), &what);
-                #[cfg(feature = "transformer")]
                 for window in [0, 1, 2, 5, seq_len, seq_len + 3] {
                     let what = format!("sliding L={seq_len} w={window} {dtype:?}");
                     let device_built =
@@ -824,7 +893,7 @@ mod tests {
     }
 
     /// The lengths held by `lru`, least recently used first.
-    fn lengths(lru: &MaskLru) -> Vec<usize> {
+    fn lengths(lru: &MaskLru<MaskKey>) -> Vec<usize> {
         lru.entries.iter().map(|((len, _, _), _)| *len).collect()
     }
 
@@ -964,9 +1033,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "transformer")]
+    fn lru_keys_distinguish_window() {
+        let mut lru = MaskLru::new(4);
+        let key = |window| (4, window, DeviceLocation::Cpu, DType::F32);
+        let narrow = build_sliding_window_mask(4, 1, &Device::Cpu, DType::F32).unwrap();
+        lru.insert(key(1), narrow.clone());
+        assert!(lru.get(&key(2)).is_none());
+        assert_eq!(lru.get(&key(1)).unwrap().id(), narrow.id());
+    }
+
+    #[test]
     fn sliding_window_mask_values() {
-        let mask = build_sliding_window_mask(4, 1, &Device::Cpu, DType::F32).unwrap();
+        let mask = create_sliding_window_mask(4, 1, &Device::Cpu, DType::F32).unwrap();
         let values: Vec<f32> = mask.flatten_all().unwrap().to_vec1().unwrap();
         let neg = f32::NEG_INFINITY;
         // Row i attends to j in [i - 1, i].
