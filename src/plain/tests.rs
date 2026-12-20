@@ -399,6 +399,18 @@ fn capturing_does_not_change_the_output() {
 }
 
 #[test]
+fn without_mask_cache_is_bit_identical() {
+    // The opt-out changes where the causal mask lives, never its values.
+    let m = model(odd_config().with_causal(true), 9);
+    let input = ids(&[&[1, 2, 3, 4, 5, 6, 0]]);
+    let cached = MIBackend::forward(&m, &input, &HookSpec::new()).unwrap();
+    let mut spec = HookSpec::new();
+    spec.without_mask_cache();
+    let uncached = MIBackend::forward(&m, &input, &spec).unwrap();
+    assert_eq!(bits(cached.output()), bits(uncached.output()));
+}
+
+#[test]
 fn causal_mask_zeroes_every_future_position_exactly() {
     let m = model(odd_config().with_causal(true), 8);
     let mut spec = HookSpec::new();

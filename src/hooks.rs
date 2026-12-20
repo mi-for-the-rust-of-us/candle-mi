@@ -701,6 +701,9 @@ pub struct HookSpec {
     state_knockout: Option<StateKnockoutSpec>,
     /// RWKV state steering specification (scale kv write at specified positions).
     state_steering: Option<StateSteeringSpec>,
+    /// When `true`, the forward pass builds its attention masks without the
+    /// process-wide mask cache (see [`without_mask_cache`](Self::without_mask_cache)).
+    bypass_mask_cache: bool,
 }
 
 impl HookSpec {
@@ -766,6 +769,41 @@ impl HookSpec {
             && self.interventions.is_empty()
             && self.state_knockout.is_none()
             && self.state_steering.is_none()
+    }
+
+    /// Build this forward pass's attention masks without the process-wide mask
+    /// cache: the cache is neither read nor filled.
+    ///
+    /// The masks are built once for the forward pass and shared by all its
+    /// layers, then dropped with it. This affects memory only, never a value:
+    /// the masks are the same, so the output is bit-identical. Useful for a
+    /// caller whose sequence lengths vary and which should not leave masks in
+    /// the cache (see [`set_mask_cache_capacity`](crate::set_mask_cache_capacity)
+    /// for the process-wide bound). Honored by every built-in backbone that
+    /// builds a mask.
+    ///
+    /// Not counted by [`is_empty`](Self::is_empty): it captures and changes
+    /// nothing.
+    ///
+    /// ```
+    /// use candle_mi::HookSpec;
+    ///
+    /// let mut hooks = HookSpec::new();
+    /// hooks.without_mask_cache();
+    /// assert!(!hooks.uses_mask_cache());
+    /// assert!(hooks.is_empty());
+    /// ```
+    pub const fn without_mask_cache(&mut self) -> &mut Self {
+        self.bypass_mask_cache = true;
+        self
+    }
+
+    /// Whether this forward pass may read and fill the process-wide mask cache
+    /// (`true` unless [`without_mask_cache`](Self::without_mask_cache) was
+    /// called).
+    #[must_use]
+    pub const fn uses_mask_cache(&self) -> bool {
+        !self.bypass_mask_cache
     }
 
     /// Number of requested captures.
@@ -869,6 +907,9 @@ impl HookSpec {
         if let Some(spec) = other.state_steering.clone() {
             self.state_steering = Some(spec);
         }
+        // The mask-cache opt-out is not counted by `is_empty`, but it is still
+        // a request: either spec asking to bypass the cache is honored.
+        self.bypass_mask_cache |= other.bypass_mask_cache;
         self
     }
 }
@@ -1806,5 +1847,24 @@ mod tests {
             "extend must not drop a state knockout"
         );
         assert!(base.is_captured(&HookPoint::Embed), "captures still merge");
+    }
+
+    /// The mask-cache opt-out changes memory only, so it leaves a spec empty,
+    /// and a merge must not lose it.
+    #[test]
+    fn without_mask_cache_is_not_content_but_survives_extend() {
+        let mut spec = HookSpec::new();
+        assert!(spec.uses_mask_cache());
+        spec.without_mask_cache();
+        assert!(!spec.uses_mask_cache());
+        assert!(spec.is_empty(), "the opt-out captures and changes nothing");
+
+        let mut base = HookSpec::new();
+        base.extend(&spec);
+        assert!(!base.uses_mask_cache(), "extend must carry the opt-out");
+
+        // Merging a spec that uses the cache does not undo the opt-out.
+        base.extend(&HookSpec::new());
+        assert!(!base.uses_mask_cache());
     }
 }

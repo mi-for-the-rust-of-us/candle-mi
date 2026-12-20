@@ -41,6 +41,7 @@ use crate::backend::MIBackend;
 use crate::config::{Activation, NormType};
 use crate::error::{MIError, Result};
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
+use crate::util::masks::ForwardMasks;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -518,8 +519,8 @@ impl PlainBlock {
     ///
     /// The operations, and their order, are `OthelloGpt`'s composed path: one
     /// `qkv` matmul, split, heads to dim 1, `AttnQ`/`AttnK`/`AttnV`, `q` scaled
-    /// by `attn_scale` (as `f64`), `q·kᵀ`, the causal mask from
-    /// `crate::util::masks::create_causal_mask`, `AttnScores`, the shared
+    /// by `attn_scale` (as `f64`), `q·kᵀ`, the causal mask held by the pass's
+    /// `ForwardMasks` (the one `OthelloGpt` uses), `AttnScores`, the shared
     /// `F32` softmax, `AttnPattern`, `pattern·v`, heads merged, `o`.
     ///
     /// # Shapes
@@ -535,6 +536,7 @@ impl PlainBlock {
         &self,
         xs: &Tensor,
         layer_idx: usize,
+        masks: &ForwardMasks,
         hooks: &HookSpec,
         cache: &mut HookCache,
     ) -> Result<Tensor> {
@@ -569,8 +571,7 @@ impl PlainBlock {
         let q = (q * self.attn_scale)?;
         let mut scores = q.matmul(&k_t)?;
         if self.causal {
-            let mask =
-                crate::util::masks::create_causal_mask(seq_len, scores.device(), scores.dtype())?;
+            let mask = masks.causal(scores.device(), scores.dtype())?;
             scores = scores.broadcast_add(&mask)?;
         }
         hook_point(&mut scores, HookPoint::AttnScores(layer_idx), hooks, cache)?;
@@ -613,6 +614,7 @@ impl PlainBlock {
         &self,
         hidden_in: &Tensor,
         layer_idx: usize,
+        masks: &ForwardMasks,
         hooks: &HookSpec,
         cache: &mut HookCache,
     ) -> Result<Tensor> {
@@ -622,7 +624,7 @@ impl PlainBlock {
         // --- attention sublayer ---
         let residual = hidden.clone();
         let normed1 = apply_norm(self.ln1.as_ref(), &residual)?;
-        let mut attn = self.attention(&normed1, layer_idx, hooks, cache)?;
+        let mut attn = self.attention(&normed1, layer_idx, masks, hooks, cache)?;
         hook_point(&mut attn, HookPoint::AttnOut(layer_idx), hooks, cache)?;
         hidden = (residual + attn)?;
         hook_point(&mut hidden, HookPoint::ResidMid(layer_idx), hooks, cache)?;
@@ -885,8 +887,11 @@ impl MIBackend for PlainTransformer {
         let mut cache = HookCache::new(Tensor::zeros(1, DType::F32, device)?);
         hook_point(&mut hidden, HookPoint::Embed, hooks, &mut cache)?;
 
+        // One causal mask for the whole pass, shared by every layer, built only
+        // if a layer asks for it.
+        let masks = ForwardMasks::new(seq_len, hooks);
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            hidden = block.forward(&hidden, layer_idx, hooks, &mut cache)?;
+            hidden = block.forward(&hidden, layer_idx, &masks, hooks, &mut cache)?;
         }
 
         let logits = self.head_forward(&hidden, hooks, &mut cache)?;

@@ -34,6 +34,7 @@ use serde_json::Value;
 use crate::backend::MIBackend;
 use crate::error::{MIError, Result};
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
+use crate::util::masks::ForwardMasks;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -265,6 +266,7 @@ impl OthelloBlock {
         &self,
         xs: &Tensor,
         layer_idx: usize,
+        masks: &ForwardMasks,
         hooks: &HookSpec,
         cache: &mut HookCache,
     ) -> Result<Tensor> {
@@ -320,8 +322,7 @@ impl OthelloBlock {
         let q = (q * self.scale)?;
         let mut scores = q.matmul(&k_t)?;
         if self.causal {
-            let mask =
-                crate::util::masks::create_causal_mask(seq_len, scores.device(), scores.dtype())?;
+            let mask = masks.causal(scores.device(), scores.dtype())?;
             scores = scores.broadcast_add(&mask)?;
         }
         hook_point(&mut scores, HookPoint::AttnScores(layer_idx), hooks, cache)?;
@@ -403,6 +404,7 @@ impl OthelloBlock {
         &self,
         hidden_in: &Tensor,
         layer_idx: usize,
+        masks: &ForwardMasks,
         hooks: &HookSpec,
         cache: &mut HookCache,
     ) -> Result<Tensor> {
@@ -414,7 +416,7 @@ impl OthelloBlock {
         // Backward-safe dispatch: with-bias `LayerNorm` takes candle's fused
         // (no-backward) kernel; route through `nn_ops` so training works.
         let normed1 = crate::nn_ops::layer_norm(&self.ln1, &residual)?;
-        let mut attn = self.attention(&normed1, layer_idx, hooks, cache)?;
+        let mut attn = self.attention(&normed1, layer_idx, masks, hooks, cache)?;
         hook_point(&mut attn, HookPoint::AttnOut(layer_idx), hooks, cache)?;
         hidden = (residual + attn)?;
         hook_point(&mut hidden, HookPoint::ResidMid(layer_idx), hooks, cache)?;
@@ -748,8 +750,11 @@ impl OthelloGpt {
         let mut cache = HookCache::new(Tensor::zeros(1, DType::F32, device)?);
         hook_point(&mut hidden, HookPoint::Embed, hooks, &mut cache)?;
 
+        // One causal mask for the whole pass, shared by every layer, built only
+        // if a layer asks for it.
+        let masks = ForwardMasks::new(seq_len, hooks);
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            hidden = block.forward(&hidden, layer_idx, hooks, &mut cache)?;
+            hidden = block.forward(&hidden, layer_idx, &masks, hooks, &mut cache)?;
         }
 
         let logits = self.head_forward(&hidden, hooks, &mut cache)?;
@@ -1265,6 +1270,33 @@ mod tests {
         let input = Tensor::new(&[[1u32, 2, 3, 4]], &device).unwrap();
         let cache = model.forward(&input, &HookSpec::new()).unwrap();
         assert_eq!(cache.output().dims3().unwrap(), (1, 4, 12));
+    }
+
+    #[test]
+    fn without_mask_cache_is_bit_identical() {
+        // The opt-out changes where the causal mask lives, never its values,
+        // so the logits agree to the bit.
+        let device = Device::Cpu;
+        let cfg = OthelloGptConfig::new(12, 6, 2, 2, 8, true).unwrap();
+        let vb = synthetic_var_builder(&cfg, &device).unwrap();
+        let model = OthelloGpt::load(cfg, vb).unwrap();
+
+        let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &device).unwrap();
+        let cached = model.forward(&input, &HookSpec::new()).unwrap();
+        let mut hooks = HookSpec::new();
+        hooks.without_mask_cache();
+        let uncached = model.forward(&input, &hooks).unwrap();
+
+        let to_bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        assert_eq!(to_bits(cached.output()), to_bits(uncached.output()));
     }
 
     #[test]

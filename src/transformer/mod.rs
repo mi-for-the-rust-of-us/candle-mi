@@ -23,7 +23,7 @@ use crate::backend::{self, MIBackend};
 use crate::config::TransformerConfig;
 use crate::error::Result;
 use crate::hooks::{HookCache, HookPoint, HookSpec, hook_point};
-use crate::util::masks;
+use crate::util::masks::ForwardMasks;
 
 use self::attention::Attention;
 use self::mlp::Mlp;
@@ -246,7 +246,7 @@ impl GenericTransformer {
         mut hidden: Tensor,
         start: usize,
         end: usize,
-        seq_len: usize,
+        masks: &ForwardMasks,
         device: &Device,
         dtype: DType,
         hooks: &HookSpec,
@@ -270,7 +270,7 @@ impl GenericTransformer {
             hidden = layer.input_norm.forward(&hidden)?;
 
             // Attention mask for this layer
-            let mask = self.mask_for_layer(layer_idx, seq_len, device, dtype)?;
+            let mask = self.mask_for_layer(layer_idx, masks, device, dtype)?;
 
             // Self-attention (hooks for Q, K, V, Scores, Pattern handled inside)
             hidden = layer.attention.forward(
@@ -422,12 +422,15 @@ impl GenericTransformer {
 
         spec.validate(self.config.num_layers, seq_len, self.config.hidden_size)?;
 
+        // One set of masks for the whole pass, every loop iteration included.
+        let masks = ForwardMasks::new(seq_len, hooks);
+
         // Pre-loop layers
         hidden = self.forward_layer_range(
             hidden,
             0,
             spec.loop_start,
-            seq_len,
+            &masks,
             device,
             dtype,
             hooks,
@@ -446,7 +449,7 @@ impl GenericTransformer {
             hidden,
             spec.loop_start,
             spec.loop_end + 1,
-            seq_len,
+            &masks,
             device,
             dtype,
             hooks,
@@ -469,7 +472,7 @@ impl GenericTransformer {
                 hidden,
                 spec.loop_start,
                 spec.loop_end + 1,
-                seq_len,
+                &masks,
                 device,
                 dtype,
                 hooks,
@@ -482,7 +485,7 @@ impl GenericTransformer {
             hidden,
             spec.loop_end + 1,
             self.config.num_layers,
-            seq_len,
+            &masks,
             device,
             dtype,
             hooks,
@@ -583,14 +586,14 @@ impl GenericTransformer {
     fn mask_for_layer(
         &self,
         layer_idx: usize,
-        seq_len: usize,
+        masks: &ForwardMasks,
         device: &Device,
         dtype: DType,
     ) -> Result<Tensor> {
         // Masked-diffusion LMs (e.g. Dream) run the decoder non-causally: every
         // position attends to every other, so no causal/sliding mask applies.
         if self.config.bidirectional {
-            return masks::create_bidirectional_mask(seq_len, device, dtype);
+            return masks.bidirectional(device, dtype);
         }
 
         let use_sliding = match (
@@ -603,10 +606,10 @@ impl GenericTransformer {
         };
 
         if use_sliding && let Some(window) = self.config.sliding_window {
-            return create_sliding_window_mask(seq_len, window, device, dtype);
+            return masks.sliding_window(window, device, dtype);
         }
 
-        masks::create_causal_mask(seq_len, device, dtype)
+        masks.causal(device, dtype)
     }
 }
 
@@ -635,13 +638,14 @@ impl MIBackend for GenericTransformer {
         let device = input_ids.device();
         let (hidden, dtype, mut cache) = self.embed_with_hooks(input_ids, hooks)?;
         let (_, seq_len, _) = hidden.dims3()?;
+        let masks = ForwardMasks::new(seq_len, hooks);
 
         // --- All layers ---
         let hidden = self.forward_layer_range(
             hidden,
             0,
             self.config.num_layers,
-            seq_len,
+            &masks,
             device,
             dtype,
             hooks,
@@ -706,29 +710,97 @@ fn inject_feedback_at_position(
     Ok(hidden.broadcast_add(&delta)?)
 }
 
-/// Create a sliding window causal mask.
-///
-/// # Shapes
-/// - returns: `[1, 1, seq_len, seq_len]`
-///
-/// Positions beyond the window or in the future are set to `-inf`.
-fn create_sliding_window_mask(
-    seq_len: usize,
-    window: usize,
-    device: &Device,
-    dtype: DType,
-) -> Result<Tensor> {
-    let mut mask_data = vec![0.0_f32; seq_len * seq_len];
-    for i in 0..seq_len {
-        for j in 0..seq_len {
-            let idx = i * seq_len + j;
-            if j > i || i.saturating_sub(j) > window {
-                // idx is always < seq_len * seq_len by construction
-                if let Some(cell) = mask_data.get_mut(idx) {
-                    *cell = f32::NEG_INFINITY;
-                }
-            }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use candle_core::{DType, Device, Tensor};
+    use candle_nn::{VarBuilder, VarMap};
+
+    use super::GenericTransformer;
+    use crate::backend::MIBackend;
+    use crate::config::TransformerConfig;
+    use crate::hooks::HookSpec;
+
+    /// A tiny Mistral (every layer sliding-window, window 2) with random
+    /// weights, or the same model with plain causal attention.
+    fn tiny_model(sliding_window: Option<usize>) -> GenericTransformer {
+        let mut json = serde_json::json!({
+            "model_type": "mistral",
+            "hidden_size": 8,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "intermediate_size": 16,
+            "vocab_size": 16
+        });
+        if let Some(window) = sliding_window {
+            json["sliding_window"] = serde_json::json!(window);
+        }
+        let config = TransformerConfig::from_hf_config(&json).unwrap();
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        GenericTransformer::load(config, &device, DType::F32, vb).unwrap()
+    }
+
+    /// The bit patterns of a tensor's values, for exact comparison.
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// The mask-cache opt-out changes where the masks live, never their
+    /// values: the logits agree to the bit, on the causal and the
+    /// sliding-window paths.
+    #[test]
+    fn without_mask_cache_is_bit_identical() {
+        let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &Device::Cpu).unwrap();
+        for window in [None, Some(2)] {
+            let model = tiny_model(window);
+            let cached = model.forward(&input, &HookSpec::new()).unwrap();
+            let mut hooks = HookSpec::new();
+            hooks.without_mask_cache();
+            let uncached = model.forward(&input, &hooks).unwrap();
+            assert_eq!(
+                bits(cached.output()),
+                bits(uncached.output()),
+                "sliding_window = {window:?}"
+            );
         }
     }
-    Ok(Tensor::from_vec(mask_data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?)
+
+    /// The sliding window reaches the forward: with window 2 the logits differ
+    /// from plain causal attention on the same weights, so the test above
+    /// exercised the sliding path, not the causal one twice.
+    #[test]
+    fn sliding_window_changes_the_logits() {
+        let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &Device::Cpu).unwrap();
+        let varmap = VarMap::new();
+        let device = Device::Cpu;
+        let mut json = serde_json::json!({
+            "model_type": "mistral",
+            "hidden_size": 8,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "intermediate_size": 16,
+            "vocab_size": 16
+        });
+        let causal_config = TransformerConfig::from_hf_config(&json).unwrap();
+        json["sliding_window"] = serde_json::json!(1);
+        let sliding_config = TransformerConfig::from_hf_config(&json).unwrap();
+        // One `VarMap`, so both models read the same weights.
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let causal = GenericTransformer::load(causal_config, &device, DType::F32, vb).unwrap();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let sliding = GenericTransformer::load(sliding_config, &device, DType::F32, vb).unwrap();
+        let a = causal.forward(&input, &HookSpec::new()).unwrap();
+        let b = sliding.forward(&input, &HookSpec::new()).unwrap();
+        assert_ne!(bits(a.output()), bits(b.output()));
+    }
 }
