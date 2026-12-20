@@ -1,7 +1,8 @@
 # Bound the attention-mask caches
 
-**Status:** Implemented (2026-12-20), on branch `mask-cache-bound`, commits `7302140` to the
-consistency pass (section 7). Answers
+**Status:** Implemented (2026-12-20), on branch `mask-cache-bound`, commits `7302140` to
+`6009744` (the consistency pass, section 7); PR
+[#7](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/7). Answers
 [`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`](../docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md),
 Asks 1, 2 and 3.
 **Module:** `src/util/masks.rs`, `src/hooks.rs`, and the three backbones that build masks
