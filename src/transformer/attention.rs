@@ -262,13 +262,17 @@ impl Attention {
         let mut scores = q.matmul(&k_t)?;
         scores = (scores * self.scale)?;
 
-        // Hook: AttnScores — capture and/or intervene (knockout)
-        hook_point(&mut scores, HookPoint::AttnScores(layer_idx), hooks, cache)?;
-
-        // Optional soft-capping (Gemma 2)
+        // Optional soft-capping (Gemma 2), BEFORE the AttnScores hook: a
+        // knockout adds `-inf` at the hook, and `tanh` would turn it into
+        // `-cap`, leaving the edge a weight of about `e^-cap` instead of 0.
+        // So the hook sees (and edits) the capped scores that enter the mask
+        // and the softmax.
         if let Some(cap) = self.attn_logit_softcapping {
             scores = ((scores / cap)?.tanh()? * cap)?;
         }
+
+        // Hook: AttnScores — capture and/or intervene (knockout)
+        hook_point(&mut scores, HookPoint::AttnScores(layer_idx), hooks, cache)?;
 
         // Apply causal mask
         scores = scores.broadcast_add(mask)?;

@@ -139,7 +139,7 @@ pass, in execution order.  All hook points support both **capture** and
 | `AttnQ(i)` | `blocks.{i}.attn.hook_q` | `[batch, n_heads, seq, head_dim]` | Query vectors (before RoPE) |
 | `AttnK(i)` | `blocks.{i}.attn.hook_k` | `[batch, n_kv_heads, seq, head_dim]` | Key vectors (before RoPE) |
 | `AttnV(i)` | `blocks.{i}.attn.hook_v` | `[batch, n_kv_heads, seq, head_dim]` | Value vectors |
-| `AttnScores(i)` | `blocks.{i}.attn.hook_scores` | `[batch, n_heads, seq_q, seq_k]` | Pre-softmax attention logits |
+| `AttnScores(i)` | `blocks.{i}.attn.hook_scores` | `[batch, n_heads, seq_q, seq_k]` | Pre-softmax attention logits, before the causal mask (on Gemma 2, after its soft-cap) |
 | `AttnPattern(i)` | `blocks.{i}.attn.hook_pattern` | `[batch, n_heads, seq_q, seq_k]` | Post-softmax attention probabilities |
 | `AttnOut(i)` | `blocks.{i}.hook_attn_out` | `[batch, seq, hidden]` | Attention output (after `o_proj`) |
 | `ResidMid(i)` | `blocks.{i}.hook_resid_mid` | `[batch, seq, hidden]` | Residual stream after attention, before MLP |
@@ -163,7 +163,10 @@ pass, in execution order.  All hook points support both **capture** and
   interventions: if you replace Q or K, RoPE is applied to the replacement.
 - `AttnScores` is the standard point for knockout masks (`Intervention::Knockout`).
   The mask is added pre-softmax, so `-inf` entries become zero probability
-  after softmax.
+  after softmax, exactly. On Gemma 2 the hook sits after the attention-logit
+  soft-cap (`cap * tanh(x / cap)`), so a capture there reads the capped scores
+  and an intervention edits them; were the cap after the hook, it would turn a
+  knockout's `-inf` into `-cap` and leave the edge a weight of about `e^-cap`.
 - **`Intervention::PatchAt` is accepted only where the Shape column reads
   `[batch, seq, hidden]`**, because only there is dim 1 the sequence.  At the
   five attention hook points dim 1 is a head, so a positional patch would

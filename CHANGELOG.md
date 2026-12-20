@@ -117,6 +117,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   needed. Each forward pass now holds its own masks and shares them across its layers
   (`ForwardMasks`, under Added), so `GenericTransformer` builds its sliding-window mask once per
   pass instead of once per sliding layer (same values).
+- **A knockout at `AttnScores` was not exact on Gemma 2** (`design/gemma2-knockout-softcap.md`;
+  found by askesis's figure-13 newline-knockout work). `GenericTransformer` fired the `AttnScores`
+  hook before Gemma 2's attention-logit soft-cap, `cap * tanh(x / cap)`, which turned a knockout's
+  `-inf` into `-50`: the edge kept a weight of about `e^-50` instead of 0 (measured `6.3e-23` on a
+  tiny Gemma 2). The cap now comes first. **On Gemma 2, `AttnScores` is now the capped scores**:
+  a capture reads them, and an intervention there edits what enters the softmax, so `Knockout`,
+  `Scale`, `Add` and `Replace` now act after the cap (`Zero` gives the same result either way).
+  Without hooks nothing changes, and no other model has the cap.
 - **An empty attention mask (`seq_len` 0) failed on CUDA** in every dtype but `F32`, with
   `CUDA_ERROR_INVALID_VALUE`: a zero-element kernel launch (the old builders' `to_dtype`) is an
   invalid argument there. Empty masks are now built with no kernel launch.
