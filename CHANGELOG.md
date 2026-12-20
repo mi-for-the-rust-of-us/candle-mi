@@ -67,9 +67,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HookSpec::uses_mask_cache()`; it is honored by `GenericTransformer`, `OthelloGpt` and
   `PlainTransformer`, is not counted by `is_empty()`, and is carried by `extend()`. Memory only:
   every output is bit-identical with and without it.
+- **`create_sliding_window_mask(seq_len, window, device, dtype)`, and a cache for sliding-window
+  masks** (`design/mask-device-build.md`). A third bounded cache beside the causal and
+  bidirectional ones, keyed by the window as well, under the same controls
+  (`set_mask_cache_capacity`, `clear_mask_caches`, `HookSpec::without_mask_cache`).
+  `GenericTransformer`'s sliding-window layers (Mistral, Gemma 2, ...) now reuse the mask across
+  forward passes instead of rebuilding it on every one.
+- **`ForwardMasks` is public.** The per-forward mask holder the built-in backbones use: one per
+  forward pass, a mask built on first use and shared by every layer, honoring
+  `HookSpec::without_mask_cache()`. A custom `MIBackend` can now honor the opt-out without
+  building its own masks.
 
 ### Changed
 
+- **Attention masks are built on the device** (`design/mask-device-build.md`; Ask 4 of
+  `docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`). The causal,
+  sliding-window and multi-token generation masks were built as an `L x L` `f32` buffer on the
+  host and uploaded (27 MB per new mask at L = 2,600); they are now built by tensor kernels on
+  their device, from position vectors (two, three with a window). No value changes: the device
+  builders match the old host builders bit for bit on CPU in `F32`, `F64`, `BF16` and `F16`, and a
+  sliding window larger than the sequence still gives the causal mask (it is clamped to
+  `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`. An empty mask
+  (`seq_len` 0) is now built without any kernel launch: on CUDA the old path failed there in every
+  dtype but `F32` (`CUDA_ERROR_INVALID_VALUE` from a zero-element `to_dtype`).
 - **`fused-attn` now depends on candle-fused-attn 0.5** (was 0.4; a 0.x minor, so `"0.4"` did not
   accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
   empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and

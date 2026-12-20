@@ -2,8 +2,10 @@
 > unreleased, ships with v0.2.4. **Confirmed on the reader** the same day (Closure, "The probe on
 > the fix"). Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
 > (`set_mask_cache_capacity`, `mask_cache_capacity`), `HookSpec::without_mask_cache()` keeps a
-> forward out of the cache, and the docs say so. Ask 4 (masks built on the device, caching the
-> sliding-window mask) is deferred. See the Closure below and `design/mask-cache-bound.md`.
+> forward out of the cache, and the docs say so. **Ask 4 shipped the same day**, in PR #8
+> (branch `mask-device-build`, `design/mask-device-build.md`), also for v0.2.4: masks are built on the
+> device, the sliding-window mask has its own bounded cache, and `ForwardMasks` is exported for
+> custom backends. See the Closure below and `design/mask-cache-bound.md`.
 
 # The causal-mask cache grows without bound: a variable-length reader adds 10 GiB of VRAM in 3,000 rows
 
@@ -246,7 +248,7 @@ What shipped, in PR #7 (`design/mask-cache-bound.md`; merged to `main` as `2d9d4
   module doc, `HOOKS.md` ("Attention Masks and the Mask Cache") and `BACKENDS.md` ("Attention
   Masks") now say the cache is bounded and how to control it.
 - **Deferred: Ask 4.** Masks are still built on the host and uploaded, and the sliding-window mask
-  is still never globally cached.
+  is still never globally cached. (Shipped later the same day: "Ask 4, shipped" at the end.)
 
 Found on the way: the cache was also what let the layers of one forward share one mask, so a bound
 of 0 (or an opt-out) would have rebuilt the mask once per layer, as this report's Ask 1 warned.
@@ -349,3 +351,23 @@ mismatch (`esaxx-rs` built with `/MT`, something else with `/MD`).
 `forget_masks()` with `hooks.without_mask_cache()` (with lengths that vary, the reader almost
 never hits the cache, so keeping no masks is the right setting, per call rather than global), and
 run the 2,000-row identity check against the saved `01b231f9` binary.
+
+### Ask 4, shipped (December 20, 2026)
+
+On branch `mask-device-build` (`design/mask-device-build.md`), unreleased, ships with v0.2.4:
+
+- **Masks built on the device.** The causal, sliding-window and multi-token generation masks are
+  built by tensor kernels on their device (`u32` position vectors, compared, then
+  `where_cond`), the construction of candle's own `Tensor::tril2`. The host now builds only the
+  position vectors, not the `L x L` matrix: at L = 2,600 a causal mask needs 5,200 `u32` values
+  instead of a 27 MB `f32` buffer per new mask. No value changes: the old host builders are kept
+  as test references, and the device builders match them bit for bit on CPU in `f32`, `f64`,
+  `bf16` and `f16`.
+- **The sliding-window mask is cached.** A third bounded cache, keyed by the window as well, under
+  the same controls (`set_mask_cache_capacity`, `clear_mask_caches`, `without_mask_cache`), and a
+  public `create_sliding_window_mask`.
+- **`ForwardMasks` is exported**, so a custom `MIBackend` can honor `without_mask_cache()` without
+  building its own masks.
+
+For this report's reader, which runs `OthelloGpt` (causal masks only), the change is speed, not
+memory: the same masks, built without a host buffer and an upload.

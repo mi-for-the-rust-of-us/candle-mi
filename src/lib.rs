@@ -477,8 +477,9 @@ pub use steering::contrastive::{
 
 // Utility — masks
 pub use util::masks::{
-    DEFAULT_MASK_CACHE_CAPACITY, clear_mask_caches, create_bidirectional_mask, create_causal_mask,
-    create_generation_mask, mask_cache_capacity, set_mask_cache_capacity,
+    DEFAULT_MASK_CACHE_CAPACITY, ForwardMasks, clear_mask_caches, create_bidirectional_mask,
+    create_causal_mask, create_generation_mask, create_sliding_window_mask, mask_cache_capacity,
+    set_mask_cache_capacity,
 };
 
 // Utility — PCA

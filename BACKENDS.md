@@ -410,20 +410,32 @@ only for terminal read-outs where no gradient can ever be wanted
 
 ### Attention Masks
 
-`candle_mi::create_causal_mask` and `create_bidirectional_mask` return a
-`[1, 1, seq_len, seq_len]` additive mask from a process-wide cache. The cache
-is **bounded**: it keeps the 8 most recently used masks of each kind
+`candle_mi::create_causal_mask`, `create_sliding_window_mask` and
+`create_bidirectional_mask` return a `[1, 1, seq_len, seq_len]` additive mask,
+built on the target device, from a process-wide cache. Each cache is
+**bounded**: it keeps the 8 most recently used masks of its kind
 (`DEFAULT_MASK_CACHE_CAPACITY`, adjustable with `set_mask_cache_capacity`),
 so a backend whose callers vary the sequence length does not accumulate one
-mask per length. A custom backend can call them at every layer; past the
-first layer, each call is a cache hit.
+mask per length.
 
-The built-in backbones (`GenericTransformer`, `OthelloGpt`,
-`PlainTransformer`) go one step further: each forward pass holds its masks
-and hands the same tensor to every layer, and honors
+A custom backend should take its masks from a `candle_mi::ForwardMasks`, as
+the built-in backbones (`GenericTransformer`, `OthelloGpt`,
+`PlainTransformer`) do: create one per forward pass from that pass's
+`HookSpec`, and ask it for a mask at each layer. It builds each mask on first
+use, hands the same tensor to every later layer, and honors
 `HookSpec::without_mask_cache()`, which keeps that forward out of the cache
-entirely. A custom backend that wants to honor the opt-out can read
-`hooks.uses_mask_cache()` and build its own mask when it is `false`.
+entirely.
+
+```rust
+use candle_mi::ForwardMasks;
+
+// In `MIBackend::forward(&self, input_ids, hooks)`:
+let masks = ForwardMasks::new(seq_len, hooks);
+for layer in &self.layers {
+    let mask = masks.causal(&device, dtype)?; // built once, shared
+    // ... add `mask` to the attention scores ...
+}
+```
 
 ### Hook Integration Checklist
 

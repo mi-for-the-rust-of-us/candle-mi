@@ -94,7 +94,8 @@ carried by `extend()`.
 
 ## 6. Not in this change
 
-- Ask 4: masks built on the device, and caching the sliding-window mask.
+- Ask 4: masks built on the device, and caching the sliding-window mask. Done later the same
+  day, with `ForwardMasks` exported: [`design/mask-device-build.md`](mask-device-build.md).
 - The note's unexplained ~40 % of the growth (a hypothesis about CUDA's memory pool). Bounding the
   masks removes the trigger; `candle_mi::sync_and_trim_gpu` (`memory` + `cuda`) already exists
   for pool trimming and is a way to test that hypothesis.
