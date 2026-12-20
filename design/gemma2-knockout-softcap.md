@@ -1,6 +1,7 @@
 # Gemma 2: the soft-cap before the `AttnScores` hook, so a knockout is exact
 
-**Status:** Planned (2026-12-20), on branch `gemma2-knockout-softcap`. Ships with v0.2.4.
+**Status:** Implemented (2026-12-20), on branch `gemma2-knockout-softcap`, not yet merged; see
+section 7. Ships with v0.2.4.
 **Module:** `src/transformer/attention.rs`.
 
 ## 1. Problem
@@ -65,3 +66,22 @@ Swap the two steps: soft-cap, then the `AttnScores` hook, then the causal mask a
 
 - Any other model's attention, or the final-logit soft-cap (`final_logit_softcapping`), which acts
   on the logits after every hook point.
+
+## 7. As implemented
+
+- **The fix** is the planned swap, with a comment at the cap saying why it must come first.
+- **The test, red then green (MEASURED).** `knockout_is_exact_under_the_softcap` failed on the
+  unfixed code with `head 0: 6.320171e-23`, about `e^-50` divided by the row's normaliser, and
+  reads `0.0` in both heads after the fix. The tiny config asserts its soft-cap is `Some(50.0)`,
+  so the test cannot silently stop exercising the cap.
+- **What else the change reaches.** Nothing: `Attention::forward` is the only place in
+  `GenericTransformer` that caps or fires `AttnScores` (both the forward and the recurrent path
+  call it), and the other backends that fire `AttnScores` (`OthelloGpt`, `PlainTransformer`,
+  MDLM, `StoicheiaTransformer`) have no soft-cap. `src/interp/intervention.rs` already documented
+  a knockout as giving exactly 0; that was false on Gemma 2 and is now true.
+- **Interventions affected.** `Knockout`, `Scale`, `Add` and `Replace` now act after the cap.
+  `Zero` gives the same result in either order (`tanh(0) = 0`); `PatchAt` is refused at attention
+  hook points.
+- **Consistency review** (a fresh subagent given the diff, `CONVENTIONS.md` and this doc): no
+  must-fix; three nits, all applied (this Status line, the `Zero` caveat in the CHANGELOG, "about
+  `e^-50`" in the test's doc). Its sweep found no document describing the old order.

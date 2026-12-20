@@ -122,8 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   hook before Gemma 2's attention-logit soft-cap, `cap * tanh(x / cap)`, which turned a knockout's
   `-inf` into `-50`: the edge kept a weight of about `e^-50` instead of 0 (measured `6.3e-23` on a
   tiny Gemma 2). The cap now comes first. **On Gemma 2, `AttnScores` is now the capped scores**:
-  a capture reads them, and every intervention there (`Knockout`, `Scale`, `Add`, `Replace`) edits
-  what enters the softmax. Without hooks nothing changes, and no other model has the cap.
+  a capture reads them, and an intervention there edits what enters the softmax, so `Knockout`,
+  `Scale`, `Add` and `Replace` now act after the cap (`Zero` gives the same result either way).
+  Without hooks nothing changes, and no other model has the cap.
 - **An empty attention mask (`seq_len` 0) failed on CUDA** in every dtype but `F32`, with
   `CUDA_ERROR_INVALID_VALUE`: a zero-element kernel launch (the old builders' `to_dtype`) is an
   invalid argument there. Empty masks are now built with no kernel launch.

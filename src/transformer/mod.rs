@@ -811,8 +811,8 @@ mod tests {
     }
 
     /// A knockout at `AttnScores` is exact under Gemma 2's soft-cap: the
-    /// knocked-out edge's attention weight is `0.0`, not the `e^-50` left
-    /// when the cap turned the `-inf` into `-50`.
+    /// knocked-out edge's attention weight is `0.0`, not the weight of about
+    /// `e^-50` left when the cap turned the `-inf` into `-50`.
     #[test]
     fn knockout_is_exact_under_the_softcap() {
         let config = tiny_gemma2_config();
