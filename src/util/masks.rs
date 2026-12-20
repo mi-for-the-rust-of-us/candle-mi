@@ -151,7 +151,86 @@ fn cached_mask(
     Ok(mask)
 }
 
-/// Build a causal mask without consulting or filling the cache.
+/// Build an additive attention mask on `device`, without consulting or
+/// filling any cache.
+///
+/// Query row `i` sits at absolute position `row_offset + i` and key column `j`
+/// at position `j`. The mask is `0.0` where row `i` may attend to column `j`,
+/// that is `j <= row_offset + i` and, when `window` is `Some(w)`,
+/// `row_offset + i <= j + w`; it is `-inf` everywhere else.
+///
+/// The `rows x cols` matrix is built by device kernels (two `arange` position
+/// vectors, compared and selected with `where_cond`), not as a host buffer
+/// uploaded to the device: only the two position vectors, `rows + cols` `u32`
+/// values, are built on the host. The values are computed in `F32` and then
+/// converted to `dtype`, as the host builders this replaces did; `0.0` and
+/// `-inf` are exact in every floating dtype.
+///
+/// # Shapes
+///
+/// - returns: `[1, 1, rows, cols]`
+///
+/// # Errors
+///
+/// Returns [`MIError::Config`] if a position does not fit in `u32`.
+/// Returns [`MIError::Model`] if tensor creation fails.
+fn build_band_mask(
+    rows: usize,
+    cols: usize,
+    row_offset: usize,
+    window: Option<usize>,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    let queries = arange_u32(row_offset, rows, device)?
+        .reshape((rows, 1))?
+        .broadcast_as((rows, cols))?;
+    let keys = arange_u32(0, cols, device)?
+        .reshape((1, cols))?
+        .broadcast_as((rows, cols))?;
+    let zeros = Tensor::new(0.0_f32, device)?.broadcast_as((rows, cols))?;
+    let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?.broadcast_as((rows, cols))?;
+
+    // Causal bound: key `j` at or before the query's position.
+    let mut mask = keys.le(&queries)?.where_cond(&zeros, &neg_inf)?;
+    if let Some(window) = window {
+        // Window bound, as `query <= key + window` so no `u32` subtraction
+        // can underflow.
+        let shifted_keys = arange_u32(window, cols, device)?
+            .reshape((1, cols))?
+            .broadcast_as((rows, cols))?;
+        mask = queries.le(&shifted_keys)?.where_cond(&mask, &neg_inf)?;
+    }
+    Ok(mask.to_dtype(dtype)?.reshape((1, 1, rows, cols))?)
+}
+
+/// The `len` positions `start..start + len` as a `u32` vector on `device`.
+///
+/// # Shapes
+///
+/// - returns: `[len]`
+///
+/// # Errors
+///
+/// Returns [`MIError::Config`] if `start + len` does not fit in `u32`.
+/// Returns [`MIError::Model`] if tensor creation fails.
+fn arange_u32(start: usize, len: usize, device: &Device) -> Result<Tensor> {
+    let end = start
+        .checked_add(len)
+        .and_then(|end| u32::try_from(end).ok())
+        .ok_or_else(|| {
+            MIError::Config(format!(
+                "mask position {start} + {len} out of range (max {})",
+                u32::MAX
+            ))
+        })?;
+    // `start <= end`, so it fits too.
+    let start = u32::try_from(start)
+        .map_err(|e| MIError::Config(format!("mask position {start} out of range: {e}")))?;
+    Ok(Tensor::arange(start, end, device)?)
+}
+
+/// Build a causal mask on the device, without consulting or filling the cache.
 ///
 /// # Shapes
 ///
@@ -159,12 +238,10 @@ fn cached_mask(
 ///
 /// # Errors
 ///
+/// Returns [`MIError::Config`] if `seq_len` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 pub fn build_causal_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
-    let mask: Vec<f32> = (0..seq_len)
-        .flat_map(|i| (0..seq_len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
-        .collect();
-    Ok(Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?)
+    build_band_mask(seq_len, seq_len, 0, None, device, dtype)
 }
 
 /// Build a bidirectional (all-zeros) mask without consulting or filling the
@@ -183,7 +260,8 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
     Ok(Tensor::zeros((1, 1, seq_len, seq_len), dtype, device)?)
 }
 
-/// Build a sliding-window causal mask without consulting or filling the cache.
+/// Build a sliding-window causal mask on the device, without consulting or
+/// filling the cache.
 ///
 /// Position `i` attends to `j` when `j <= i` and `i - j <= window`; every
 /// other entry is `-inf`.
@@ -194,6 +272,7 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
 ///
 /// # Errors
 ///
+/// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 #[cfg(feature = "transformer")]
 pub fn build_sliding_window_mask(
@@ -202,18 +281,7 @@ pub fn build_sliding_window_mask(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    let mask: Vec<f32> = (0..seq_len)
-        .flat_map(|i| {
-            (0..seq_len).map(move |j| {
-                if j > i || i.saturating_sub(j) > window {
-                    f32::NEG_INFINITY
-                } else {
-                    0.0
-                }
-            })
-        })
-        .collect();
-    Ok(Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?)
+    build_band_mask(seq_len, seq_len, 0, Some(window), device, dtype)
 }
 
 /// The attention masks of one forward pass, built on first use and shared by
@@ -276,6 +344,7 @@ impl ForwardMasks {
     ///
     /// # Errors
     ///
+    /// Returns [`MIError::Config`] if `seq_len` does not fit in `u32`.
     /// Returns [`MIError::Model`] if tensor creation fails.
     /// Returns [`MIError::Hook`] if the cache lock is poisoned.
     pub fn causal(&self, device: &Device, dtype: DType) -> Result<Tensor> {
@@ -322,6 +391,7 @@ impl ForwardMasks {
     ///
     /// # Errors
     ///
+    /// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
     /// Returns [`MIError::Model`] if tensor creation fails.
     #[cfg(feature = "transformer")]
     pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
@@ -382,6 +452,7 @@ fn held(
 ///
 /// # Errors
 ///
+/// Returns [`MIError::Config`] if `seq_len` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 /// Returns [`MIError::Hook`] if the cache lock is poisoned.
 pub fn create_causal_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
@@ -438,6 +509,8 @@ pub fn create_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) 
 ///
 /// # Errors
 ///
+/// Returns [`MIError::Config`] if `start_pos + new_seq_len` or
+/// `total_seq_len` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 pub fn create_generation_mask(
     new_seq_len: usize,
@@ -452,25 +525,10 @@ pub fn create_generation_mask(
         return Ok(mask);
     }
 
-    // Multi-token generation (e.g., prompt processing without cache).
-    // Create mask where new_token[i] can see positions 0..(start_pos + i + 1).
-    let mask: Vec<f32> = (0..new_seq_len)
-        .flat_map(|i| {
-            let visible_up_to = start_pos + i;
-            (0..total_seq_len).map(move |j| {
-                if j <= visible_up_to {
-                    0.0
-                } else {
-                    f32::NEG_INFINITY
-                }
-            })
-        })
-        .collect();
-
-    let mask_tensor =
-        Tensor::from_vec(mask, (1, 1, new_seq_len, total_seq_len), device)?.to_dtype(dtype)?;
-
-    Ok(mask_tensor)
+    // Multi-token generation (e.g., prompt processing without cache): new
+    // token `i` sits at position `start_pos + i` and sees `0..=start_pos + i`.
+    // Built on the device, like the causal mask.
+    build_band_mask(new_seq_len, total_seq_len, start_pos, None, device, dtype)
 }
 
 /// Clear all cached masks (causal and bidirectional).
@@ -605,6 +663,149 @@ mod tests {
         assert_eq!(data[7], 0.0);
         assert_eq!(data[8], 0.0);
         assert_eq!(data[9], 0.0);
+    }
+
+    // -- Device builders against the host builders they replaced ----------
+    //
+    // The host builders below are the pre-device implementations, verbatim
+    // (`Vec<f32>` built on the host, uploaded, converted to the target dtype).
+    // Every device builder must equal its reference bit for bit.
+
+    /// Host reference: the causal mask as built before the device builders.
+    fn host_causal(seq_len: usize, device: &Device, dtype: DType) -> Tensor {
+        let mask: Vec<f32> = (0..seq_len)
+            .flat_map(|i| (0..seq_len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
+            .collect();
+        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
+    }
+
+    /// Host reference: the sliding-window mask as built before.
+    #[cfg(feature = "transformer")]
+    fn host_sliding(seq_len: usize, window: usize, device: &Device, dtype: DType) -> Tensor {
+        let mask: Vec<f32> = (0..seq_len)
+            .flat_map(|i| {
+                (0..seq_len).map(move |j| {
+                    if j > i || i.saturating_sub(j) > window {
+                        f32::NEG_INFINITY
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
+    }
+
+    /// Host reference: the multi-token generation mask as built before.
+    fn host_generation(
+        new_seq_len: usize,
+        total_seq_len: usize,
+        start_pos: usize,
+        device: &Device,
+        dtype: DType,
+    ) -> Tensor {
+        let mask: Vec<f32> = (0..new_seq_len)
+            .flat_map(|i| {
+                let visible_up_to = start_pos + i;
+                (0..total_seq_len).map(move |j| {
+                    if j <= visible_up_to {
+                        0.0
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                })
+            })
+            .collect();
+        Tensor::from_vec(mask, (1, 1, new_seq_len, total_seq_len), device)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
+    }
+
+    /// The floating dtypes a mask is built in.
+    const DTYPES: [DType; 4] = [DType::F32, DType::F64, DType::BF16, DType::F16];
+
+    /// Panic unless `a` and `b` have the same dtype, shape and value bits.
+    ///
+    /// Masks hold only `0.0` and `-inf`, which convert to `F64` exactly from
+    /// every floating dtype, so comparing the `F64` bits compares the values.
+    fn assert_same_mask(a: &Tensor, b: &Tensor, what: &str) {
+        assert_eq!(a.dtype(), b.dtype(), "{what}: dtype");
+        assert_eq!(a.dims(), b.dims(), "{what}: shape");
+        let bits = |t: &Tensor| -> Vec<u64> {
+            t.to_dtype(DType::F64)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(a), bits(b), "{what}: values");
+    }
+
+    /// Every device builder against its host reference on `device`.
+    fn check_device_builders_match_host(device: &Device) {
+        for dtype in DTYPES {
+            for seq_len in [1, 2, 3, 7, 64, 977] {
+                let what = format!("causal L={seq_len} {dtype:?}");
+                let device_built = build_causal_mask(seq_len, device, dtype).unwrap();
+                assert_same_mask(&device_built, &host_causal(seq_len, device, dtype), &what);
+                #[cfg(feature = "transformer")]
+                for window in [0, 1, 2, 5, seq_len, seq_len + 3] {
+                    let what = format!("sliding L={seq_len} w={window} {dtype:?}");
+                    let device_built =
+                        build_sliding_window_mask(seq_len, window, device, dtype).unwrap();
+                    let reference = host_sliding(seq_len, window, device, dtype);
+                    assert_same_mask(&device_built, &reference, &what);
+                }
+            }
+            for (new_len, total, start) in
+                [(2, 5, 3), (3, 3, 0), (4, 10, 2), (5, 9, 6), (64, 200, 136)]
+            {
+                let what = format!("generation {new_len}/{total}@{start} {dtype:?}");
+                let device_built =
+                    create_generation_mask(new_len, total, start, device, dtype).unwrap();
+                let reference = host_generation(new_len, total, start, device, dtype);
+                assert_same_mask(&device_built, &reference, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn device_builders_match_host_builders_on_cpu() {
+        check_device_builders_match_host(&Device::Cpu);
+    }
+
+    /// The same check with the masks built by CUDA kernels. Needs a CUDA
+    /// device; run locally (the oracle runner's GPU session).
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[ignore = "requires a CUDA device; run with --features cuda -- --ignored"]
+    fn device_builders_match_host_builders_on_cuda() {
+        let device = Device::new_cuda(0).unwrap();
+        check_device_builders_match_host(&device);
+    }
+
+    #[test]
+    fn positions_past_u32_are_a_config_error() {
+        let past = usize::try_from(u32::MAX).unwrap() + 1;
+        assert!(matches!(
+            arange_u32(past, 1, &Device::Cpu),
+            Err(MIError::Config(_))
+        ));
+        assert!(matches!(
+            arange_u32(1, usize::try_from(u32::MAX).unwrap(), &Device::Cpu),
+            Err(MIError::Config(_))
+        ));
     }
 
     // -- Bounded LRU cache --------------------------------------------------
