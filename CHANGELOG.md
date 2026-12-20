@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layer before: `MlpPre` is the MLP input and `MlpPost` its output. Fired by the new `plain`
   backend; the existing backends do not fire it yet.
 - **`Activation::Relu`**, `max(0, x)`, also wired into `GenericTransformer`'s MLP.
+- **Controls for the attention-mask cache** (`design/mask-cache-bound.md`).
+  `set_mask_cache_capacity(entries)` sets how many masks each cache keeps (default
+  `DEFAULT_MASK_CACHE_CAPACITY`, 8; `0` disables caching) and `mask_cache_capacity()` reads it.
+  `HookSpec::without_mask_cache()` keeps one forward pass out of the cache entirely, read back with
+  `HookSpec::uses_mask_cache()`; it is honored by `GenericTransformer`, `OthelloGpt` and
+  `PlainTransformer`, is not counted by `is_empty()`, and is carried by `extend()`. Memory only:
+  every output is bit-identical with and without it.
 
 ### Changed
 
@@ -83,6 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **The attention-mask caches grew without bound.** `create_causal_mask` and
+  `create_bidirectional_mask` kept every `[1, 1, L, L]` mask they built, keyed by length, device
+  and dtype, and never evicted one. A loop whose sequence lengths vary kept one mask per distinct
+  length: askesis's reader over `OthelloGpt` grew VRAM from 0.7 to 11.0 GiB over 3,000 rows and
+  paged on Windows (`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`). Each
+  cache is now least-recently-used, bounded to 8 masks by default. A fixed-width caller (a trainer)
+  is unaffected, and no mask value changes. `clear_mask_caches()` after every forward is no longer
+  needed. Each forward pass of the three backbones above also now holds its own masks and shares
+  them across its layers, so `GenericTransformer` builds its sliding-window mask once per pass
+  instead of once per sliding layer (same values).
 - **A `HuggingFace` config with `hidden_act: "relu"` ran with `SiLU`.** The activation parser fell
   through to its `SiLU` default for any string it did not know, `"relu"` included, so such a model
   computed the wrong activation with no warning. It now parses as `Activation::Relu`. (No model in

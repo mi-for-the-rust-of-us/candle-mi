@@ -22,6 +22,8 @@
 - [Path 3: Custom MIBackend (Non-Transformer Architectures)](#path-3-custom-mibackend-non-transformer-architectures)
   - [The MIBackend Trait](#the-mibackend-trait)
   - [Implementing forward()](#implementing-forward)
+  - [Keep the Forward Differentiable (`nn_ops`)](#keep-the-forward-differentiable-nn_ops)
+  - [Attention Masks](#attention-masks)
   - [Hook Integration Checklist](#hook-integration-checklist)
   - [Registering with MIModel::from_pretrained()](#registering-with-mimodelfrom_pretrained)
   - [Stoicheia: A Worked Example](#stoicheia-a-worked-example)
@@ -405,6 +407,23 @@ baselines keep their meaning — and a forward under a `VarMap` takes the
 composed form, which carries a backward. Direct fused calls are correct
 only for terminal read-outs where no gradient can ever be wanted
 (sampling, probability display), such as `backend.rs`'s `sample_token`.
+
+### Attention Masks
+
+`candle_mi::create_causal_mask` and `create_bidirectional_mask` return a
+`[1, 1, seq_len, seq_len]` additive mask from a process-wide cache. The cache
+is **bounded**: it keeps the 8 most recently used masks of each kind
+(`DEFAULT_MASK_CACHE_CAPACITY`, adjustable with `set_mask_cache_capacity`),
+so a backend whose callers vary the sequence length does not accumulate one
+mask per length. A custom backend can call them at every layer; past the
+first layer, each call is a cache hit.
+
+The built-in backbones (`GenericTransformer`, `OthelloGpt`,
+`PlainTransformer`) go one step further: each forward pass holds its masks
+and hands the same tensor to every layer, and honors
+`HookSpec::without_mask_cache()`, which keeps that forward out of the cache
+entirely. A custom backend that wants to honor the opt-out can read
+`hooks.uses_mask_cache()` and build its own mask when it is `false`.
 
 ### Hook Integration Checklist
 

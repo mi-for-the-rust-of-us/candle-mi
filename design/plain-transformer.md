@@ -215,8 +215,9 @@ hide:
   `96` it fails at `blocks.0.attn.hook_scores` (max `|Δ|` `7e-7`) and names
   it. The irrationality of the scale was necessary but not sufficient;
 - each with `causal = false` and `causal = true`. The causal path reuses
-  `crate::util::masks::create_causal_mask`, the function `OthelloGpt` calls,
-  so the comparison is of the same code, not of equivalent code.
+  the mask `OthelloGpt` uses (`crate::util::masks::ForwardMasks::causal`,
+  over `create_causal_mask`, since `design/mask-cache-bound.md`), so the
+  comparison is of the same code, not of equivalent code.
 
 **The bit-identity guarantee is on CPU**, where CI runs it. On CUDA the same
 shapes should select the same cuBLAS algorithms, but that is not promised: the

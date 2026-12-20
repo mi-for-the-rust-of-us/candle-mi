@@ -2,45 +2,357 @@
 
 //! Shared attention mask utilities for candle-mi.
 //!
-//! Provides cached causal masks and generation masks used across
-//! all model backends.
+//! Provides cached causal and bidirectional masks, and generation masks, used
+//! across all model backends.
 //!
 //! ## Caching Strategy
 //!
-//! Masks are cached by `(seq_len, device_location, dtype)` to avoid recreating
-//! large tensors (16MB+ for `seq_len`=2048) on every forward pass.
-//! The cache uses shallow clones (Arc bump, no data copy) for efficiency.
+//! A mask is `[1, 1, seq_len, seq_len]`, so `4 * seq_len * seq_len` bytes in
+//! `F32` (16 MB at `seq_len` = 2048, 27 MB at 2600). Rebuilding it on every
+//! forward pass is wasteful, so causal and bidirectional masks are cached by
+//! `(seq_len, device_location, dtype)`, one cache per kind. A hit is a shallow
+//! clone (an `Arc` bump, no data copy).
+//!
+//! Each cache is **bounded**: it keeps at most [`mask_cache_capacity`] masks
+//! (default [`DEFAULT_MASK_CACHE_CAPACITY`]) and evicts the least recently used
+//! one past that bound. A fixed-width caller (a trainer) builds one mask and
+//! reuses it; a caller whose lengths vary (a reader over rows of different
+//! lengths) keeps at most that many masks, not one per distinct length.
+//!
+//! Three controls:
+//! - [`set_mask_cache_capacity`] changes the bound; `0` disables caching.
+//! - [`clear_mask_caches`] empties both caches.
+//! - [`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache)
+//!   opts one forward pass out of the caches (neither read nor filled).
+//!
+//! Within one forward pass of a built-in backbone, every layer shares one mask
+//! of each kind, held by the pass (`ForwardMasks`) for its duration, whether
+//! or not the caches are used.
+//!
+//! None of them changes a mask value, so none of them changes a forward's
+//! output.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 
 use candle_core::{DType, Device, DeviceLocation, Tensor};
 
 use crate::error::{MIError, Result};
 
-/// Type alias for the causal mask cache to reduce type complexity.
-type CausalMaskCache = LazyLock<Mutex<HashMap<(usize, DeviceLocation, DType), Tensor>>>;
-
-/// Cache for causal masks indexed by `(seq_len, device_location, dtype)`.
+/// Default capacity of each mask cache, in masks.
 ///
-/// Avoids recreating the same mask tensor repeatedly (saves 16MB+ per
-/// forward pass for large sequences). Uses `DeviceLocation` as key so
-/// that masks on different GPUs are cached independently.
-static CAUSAL_MASK_CACHE: CausalMaskCache = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Covers a fixed-width trainer (one length) with room to spare, and bounds a
+/// variable-length reader to at most this many masks per cache.
+pub const DEFAULT_MASK_CACHE_CAPACITY: usize = 8;
 
-/// Cache for bidirectional (all-zeros) masks, keyed identically to the causal
-/// cache.  Bidirectional masks share the causal masks' key shape but never the
-/// same values, so they live in a separate map.
-static BIDIRECTIONAL_MASK_CACHE: CausalMaskCache = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Cache key: `(seq_len, device_location, dtype)`.
+///
+/// `DeviceLocation` rather than `Device`, so that masks on different GPUs are
+/// cached independently.
+type MaskKey = (usize, DeviceLocation, DType);
 
-/// Type alias for the mask cache guard.
-type CacheGuard = std::sync::MutexGuard<'static, HashMap<(usize, DeviceLocation, DType), Tensor>>;
+/// A small least-recently-used cache of masks.
+///
+/// A linear scan over a `VecDeque` (most recently used at the back): at the
+/// default capacity of 8 entries this is cheaper than hashing, and it needs no
+/// dependency.
+#[derive(Debug)]
+struct MaskLru {
+    /// Maximum number of masks kept; `0` keeps none.
+    capacity: usize,
+    /// Cached masks, least recently used at the front.
+    entries: VecDeque<(MaskKey, Tensor)>,
+}
+
+impl MaskLru {
+    /// An empty cache holding at most `capacity` masks.
+    const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// The cached mask for `key`, marked as the most recently used.
+    fn get(&mut self, key: &MaskKey) -> Option<Tensor> {
+        let position = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(position)?;
+        let mask = entry.1.clone(); // Shallow clone (Arc bump, no data copy)
+        self.entries.push_back(entry);
+        Some(mask)
+    }
+
+    /// Store `mask` under `key` as the most recently used, evicting the least
+    /// recently used masks past the capacity. Stores nothing at capacity `0`.
+    fn insert(&mut self, key: MaskKey, mask: Tensor) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(position) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(position);
+        }
+        self.entries.push_back((key, mask));
+        self.evict_to_capacity();
+    }
+
+    /// Change the capacity, evicting the least recently used masks at once if
+    /// the cache now holds more than `capacity`.
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.evict_to_capacity();
+    }
+
+    /// Drop the least recently used masks until at most `capacity` remain.
+    fn evict_to_capacity(&mut self) {
+        let excess = self.entries.len().saturating_sub(self.capacity);
+        self.entries.drain(..excess);
+    }
+
+    /// Drop every cached mask; the capacity is unchanged.
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Cache of causal masks (see the module's "Caching Strategy").
+static CAUSAL_MASK_CACHE: Mutex<MaskLru> = Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
+
+/// Cache of bidirectional (all-zeros) masks, keyed identically to the causal
+/// cache. Bidirectional masks share the causal masks' key shape but never the
+/// same values, so they live in a separate cache.
+static BIDIRECTIONAL_MASK_CACHE: Mutex<MaskLru> =
+    Mutex::new(MaskLru::new(DEFAULT_MASK_CACHE_CAPACITY));
 
 /// Acquire a mask cache lock, mapping poison errors to [`MIError`].
-fn lock_cache(cache: &'static CausalMaskCache) -> Result<CacheGuard> {
+fn lock_cache(cache: &'static Mutex<MaskLru>) -> Result<std::sync::MutexGuard<'static, MaskLru>> {
     cache
         .lock()
         .map_err(|e| MIError::Hook(format!("mask cache lock poisoned: {e}")))
+}
+
+/// Return the mask for `key` from `cache`, building and storing it on a miss.
+///
+/// The lock is not held while `build` runs, so two threads missing on the same
+/// key may both build it; both results are identical and the second insert
+/// replaces the first.
+fn cached_mask(
+    cache: &'static Mutex<MaskLru>,
+    key: MaskKey,
+    build: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    // The guard is a temporary of this statement, so the lock is released
+    // before `build` runs.
+    let cached = lock_cache(cache)?.get(&key);
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let mask = build()?;
+    lock_cache(cache)?.insert(key, mask.clone());
+    Ok(mask)
+}
+
+/// Build a causal mask without consulting or filling the cache.
+///
+/// # Shapes
+///
+/// - returns: `[1, 1, seq_len, seq_len]`
+///
+/// # Errors
+///
+/// Returns [`MIError::Model`] if tensor creation fails.
+pub fn build_causal_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
+    let mask: Vec<f32> = (0..seq_len)
+        .flat_map(|i| (0..seq_len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
+        .collect();
+    Ok(Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?)
+}
+
+/// Build a bidirectional (all-zeros) mask without consulting or filling the
+/// cache.
+///
+/// # Shapes
+///
+/// - returns: `[1, 1, seq_len, seq_len]` (all `0.0`)
+///
+/// # Errors
+///
+/// Returns [`MIError::Model`] if tensor creation fails.
+pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
+    // All-zeros mask: adding it to the attention scores is a no-op, i.e. full
+    // bidirectional attention.
+    Ok(Tensor::zeros((1, 1, seq_len, seq_len), dtype, device)?)
+}
+
+/// Build a sliding-window causal mask without consulting or filling the cache.
+///
+/// Position `i` attends to `j` when `j <= i` and `i - j <= window`; every
+/// other entry is `-inf`.
+///
+/// # Shapes
+///
+/// - returns: `[1, 1, seq_len, seq_len]`
+///
+/// # Errors
+///
+/// Returns [`MIError::Model`] if tensor creation fails.
+#[cfg(feature = "transformer")]
+pub fn build_sliding_window_mask(
+    seq_len: usize,
+    window: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    let mask: Vec<f32> = (0..seq_len)
+        .flat_map(|i| {
+            (0..seq_len).map(move |j| {
+                if j > i || i.saturating_sub(j) > window {
+                    f32::NEG_INFINITY
+                } else {
+                    0.0
+                }
+            })
+        })
+        .collect();
+    Ok(Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?)
+}
+
+/// The attention masks of one forward pass, built on first use and shared by
+/// all its layers.
+///
+/// A backbone creates one per forward pass and asks it for a mask at each
+/// layer. The first request builds the mask, through the process-wide cache
+/// unless the forward's [`HookSpec`](crate::HookSpec) opted out
+/// ([`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache));
+/// every later request returns the same tensor (an `Arc` bump). A pass that
+/// never asks (a fused attention path) builds nothing.
+///
+/// A request that differs from the held mask (another device or dtype, or for
+/// the sliding-window mask another window) builds a fresh mask for that
+/// request rather than return a mismatched one.
+#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+#[derive(Debug)]
+pub struct ForwardMasks {
+    /// Sequence length of the forward pass (both mask dimensions).
+    seq_len: usize,
+    /// Whether the process-wide mask caches may be read and filled.
+    use_cache: bool,
+    /// The causal mask, once built.
+    causal: std::cell::OnceCell<Tensor>,
+    /// The bidirectional (all-zeros) mask, once built.
+    #[cfg(feature = "transformer")]
+    bidirectional: std::cell::OnceCell<Tensor>,
+    /// The sliding-window mask, once built (never globally cached).
+    #[cfg(feature = "transformer")]
+    sliding_window: std::cell::OnceCell<Tensor>,
+    /// The window the held sliding-window mask was built for.
+    #[cfg(feature = "transformer")]
+    window: std::cell::OnceCell<usize>,
+}
+
+#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+impl ForwardMasks {
+    /// Masks for a forward pass over `seq_len` positions, honoring the
+    /// mask-cache setting of `hooks`.
+    #[must_use]
+    pub const fn new(seq_len: usize, hooks: &crate::HookSpec) -> Self {
+        Self {
+            seq_len,
+            use_cache: hooks.uses_mask_cache(),
+            causal: std::cell::OnceCell::new(),
+            #[cfg(feature = "transformer")]
+            bidirectional: std::cell::OnceCell::new(),
+            #[cfg(feature = "transformer")]
+            sliding_window: std::cell::OnceCell::new(),
+            #[cfg(feature = "transformer")]
+            window: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The causal mask of this pass.
+    ///
+    /// # Shapes
+    ///
+    /// - returns: `[1, 1, seq_len, seq_len]`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MIError::Model`] if tensor creation fails.
+    /// Returns [`MIError::Hook`] if the cache lock is poisoned.
+    pub fn causal(&self, device: &Device, dtype: DType) -> Result<Tensor> {
+        let seq_len = self.seq_len;
+        held(&self.causal, device, dtype, || {
+            if self.use_cache {
+                create_causal_mask(seq_len, device, dtype)
+            } else {
+                build_causal_mask(seq_len, device, dtype)
+            }
+        })
+    }
+
+    /// The bidirectional (all-zeros) mask of this pass.
+    ///
+    /// # Shapes
+    ///
+    /// - returns: `[1, 1, seq_len, seq_len]` (all `0.0`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MIError::Model`] if tensor creation fails.
+    /// Returns [`MIError::Hook`] if the cache lock is poisoned.
+    #[cfg(feature = "transformer")]
+    pub fn bidirectional(&self, device: &Device, dtype: DType) -> Result<Tensor> {
+        let seq_len = self.seq_len;
+        held(&self.bidirectional, device, dtype, || {
+            if self.use_cache {
+                create_bidirectional_mask(seq_len, device, dtype)
+            } else {
+                build_bidirectional_mask(seq_len, device, dtype)
+            }
+        })
+    }
+
+    /// The sliding-window causal mask of this pass (see
+    /// `build_sliding_window_mask`). Never globally cached; built once per
+    /// pass. A model has one window, so one held mask serves every sliding
+    /// layer; a request for another window builds a fresh mask instead.
+    ///
+    /// # Shapes
+    ///
+    /// - returns: `[1, 1, seq_len, seq_len]`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MIError::Model`] if tensor creation fails.
+    #[cfg(feature = "transformer")]
+    pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
+        let seq_len = self.seq_len;
+        let build = || build_sliding_window_mask(seq_len, window, device, dtype);
+        if *self.window.get_or_init(|| window) != window {
+            return build();
+        }
+        held(&self.sliding_window, device, dtype, build)
+    }
+}
+
+/// Return the mask held in `cell`, building and holding it on first use.
+///
+/// If the held mask is on another device or in another dtype, build a fresh
+/// one for this request without replacing the held one.
+#[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+fn held(
+    cell: &std::cell::OnceCell<Tensor>,
+    device: &Device,
+    dtype: DType,
+    build: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    if let Some(mask) = cell.get() {
+        if mask.dtype() == dtype && mask.device().location() == device.location() {
+            return Ok(mask.clone()); // Shallow clone (Arc bump, no data copy)
+        }
+        return build();
+    }
+    let mask = build()?;
+    Ok(cell.get_or_init(|| mask).clone())
 }
 
 /// Create or retrieve a cached causal mask for the given sequence length.
@@ -48,6 +360,11 @@ fn lock_cache(cache: &'static CausalMaskCache) -> Result<CacheGuard> {
 /// Returns a tensor of shape `[1, 1, seq_len, seq_len]` where:
 /// - `0.0` for positions that can attend (`j <= i`)
 /// - `-inf` for positions that cannot attend (`j > i`)
+///
+/// The mask is cached by `(seq_len, device_location, dtype)` in a bounded
+/// least-recently-used cache (see the module's "Caching Strategy",
+/// [`set_mask_cache_capacity`] and [`clear_mask_caches`]). It costs
+/// `4 * seq_len * seq_len` bytes in `F32`.
 ///
 /// # Shapes
 ///
@@ -65,39 +382,23 @@ fn lock_cache(cache: &'static CausalMaskCache) -> Result<CacheGuard> {
 ///
 /// # Errors
 ///
-/// Returns [`MIError::Model`] if tensor creation fails, or
-/// [`MIError::Hook`] if the cache lock is poisoned.
+/// Returns [`MIError::Model`] if tensor creation fails.
+/// Returns [`MIError::Hook`] if the cache lock is poisoned.
 pub fn create_causal_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
-    let cache_key = (seq_len, device.location(), dtype);
-
-    // Try to get from cache first.
-    {
-        let cache = lock_cache(&CAUSAL_MASK_CACHE)?;
-        if let Some(cached) = cache.get(&cache_key) {
-            return Ok(cached.clone()); // Shallow clone (Arc bump, no data copy)
-        }
-    }
-
-    // Create new mask.
-    let mask: Vec<f32> = (0..seq_len)
-        .flat_map(|i| (0..seq_len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
-        .collect();
-    let mask_tensor = Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)?;
-
-    // Store in cache.
-    {
-        let mut cache = lock_cache(&CAUSAL_MASK_CACHE)?;
-        cache.insert(cache_key, mask_tensor.clone());
-    }
-
-    Ok(mask_tensor)
+    cached_mask(
+        &CAUSAL_MASK_CACHE,
+        (seq_len, device.location(), dtype),
+        || build_causal_mask(seq_len, device, dtype),
+    )
 }
 
 /// Create or retrieve a cached **bidirectional** attention mask.
 ///
 /// Returns an all-zeros additive mask, so every query position may attend to
-/// every key position (no causal or sliding restriction).  Used by
+/// every key position (no causal or sliding restriction). Used by
 /// masked-diffusion language models, which run their decoder non-causally.
+///
+/// Cached like [`create_causal_mask`], in a separate bounded cache.
 ///
 /// # Shapes
 ///
@@ -105,30 +406,14 @@ pub fn create_causal_mask(seq_len: usize, device: &Device, dtype: DType) -> Resu
 ///
 /// # Errors
 ///
-/// Returns [`MIError::Model`] if tensor creation fails, or
-/// [`MIError::Hook`] if the cache lock is poisoned.
+/// Returns [`MIError::Model`] if tensor creation fails.
+/// Returns [`MIError::Hook`] if the cache lock is poisoned.
 pub fn create_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
-    let cache_key = (seq_len, device.location(), dtype);
-
-    // Try to get from cache first.
-    {
-        let cache = lock_cache(&BIDIRECTIONAL_MASK_CACHE)?;
-        if let Some(cached) = cache.get(&cache_key) {
-            return Ok(cached.clone()); // Shallow clone (Arc bump, no data copy)
-        }
-    }
-
-    // All-zeros mask: adding it to the attention scores is a no-op, i.e. full
-    // bidirectional attention.
-    let mask_tensor = Tensor::zeros((1, 1, seq_len, seq_len), dtype, device)?;
-
-    // Store in cache.
-    {
-        let mut cache = lock_cache(&BIDIRECTIONAL_MASK_CACHE)?;
-        cache.insert(cache_key, mask_tensor.clone());
-    }
-
-    Ok(mask_tensor)
+    cached_mask(
+        &BIDIRECTIONAL_MASK_CACHE,
+        (seq_len, device.location(), dtype),
+        || build_bidirectional_mask(seq_len, device, dtype),
+    )
 }
 
 /// Create a causal mask for generation with KV-cache.
@@ -188,18 +473,46 @@ pub fn create_generation_mask(
     Ok(mask_tensor)
 }
 
-/// Clear all cached masks.
+/// Clear all cached masks (causal and bidirectional).
 ///
-/// Useful for memory management in long-running applications or
-/// when switching between different sequence lengths.
+/// The capacity is unchanged. Masks are rebuilt on demand with the same
+/// values, so clearing never changes a forward's output. With the caches
+/// bounded (see [`set_mask_cache_capacity`]) this is rarely needed; it frees
+/// the cached masks at once, e.g. before a memory measurement.
 ///
 /// # Errors
 ///
-/// Returns [`MIError::Hook`] if the cache lock is poisoned.
+/// Returns [`MIError::Hook`] if a cache lock is poisoned.
 pub fn clear_mask_caches() -> Result<()> {
     lock_cache(&CAUSAL_MASK_CACHE)?.clear();
     lock_cache(&BIDIRECTIONAL_MASK_CACHE)?.clear();
     Ok(())
+}
+
+/// Set the capacity of each mask cache (causal and bidirectional), in masks.
+///
+/// Past the capacity, the least recently used mask is evicted. Lowering the
+/// capacity evicts at once; `0` disables caching (every mask is rebuilt on
+/// demand, and a forward pass still builds each mask only once for all its
+/// layers). The default is [`DEFAULT_MASK_CACHE_CAPACITY`]. The setting is
+/// process-wide.
+///
+/// # Errors
+///
+/// Returns [`MIError::Hook`] if a cache lock is poisoned.
+pub fn set_mask_cache_capacity(entries: usize) -> Result<()> {
+    lock_cache(&CAUSAL_MASK_CACHE)?.set_capacity(entries);
+    lock_cache(&BIDIRECTIONAL_MASK_CACHE)?.set_capacity(entries);
+    Ok(())
+}
+
+/// The capacity of each mask cache, in masks (see [`set_mask_cache_capacity`]).
+///
+/// # Errors
+///
+/// Returns [`MIError::Hook`] if the cache lock is poisoned.
+pub fn mask_cache_capacity() -> Result<usize> {
+    Ok(lock_cache(&CAUSAL_MASK_CACHE)?.capacity)
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +523,8 @@ pub fn clear_mask_caches() -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    use crate::hooks::HookSpec;
 
     #[test]
     fn causal_mask_shape() {
@@ -290,5 +605,188 @@ mod tests {
         assert_eq!(data[7], 0.0);
         assert_eq!(data[8], 0.0);
         assert_eq!(data[9], 0.0);
+    }
+
+    // -- Bounded LRU cache --------------------------------------------------
+    //
+    // These tests drive a local `MaskLru`, not the process-wide caches, so the
+    // tests running in parallel cannot disturb them.
+
+    /// The cache key of a CPU `F32` mask of length `seq_len`.
+    fn cpu_key(seq_len: usize) -> MaskKey {
+        (seq_len, DeviceLocation::Cpu, DType::F32)
+    }
+
+    /// A CPU `F32` causal mask of length `seq_len`, built uncached.
+    fn cpu_mask(seq_len: usize) -> Tensor {
+        build_causal_mask(seq_len, &Device::Cpu, DType::F32).unwrap()
+    }
+
+    /// The lengths held by `lru`, least recently used first.
+    fn lengths(lru: &MaskLru) -> Vec<usize> {
+        lru.entries.iter().map(|((len, _, _), _)| *len).collect()
+    }
+
+    #[test]
+    fn lru_hit_returns_the_stored_tensor() {
+        let mut lru = MaskLru::new(2);
+        let mask = cpu_mask(3);
+        lru.insert(cpu_key(3), mask.clone());
+        let hit = lru.get(&cpu_key(3)).unwrap();
+        // Same storage: a hit is an `Arc` bump, not a rebuild.
+        assert_eq!(hit.id(), mask.id());
+        assert!(lru.get(&cpu_key(4)).is_none());
+    }
+
+    #[test]
+    fn lru_evicts_the_least_recently_used() {
+        let mut lru = MaskLru::new(2);
+        lru.insert(cpu_key(1), cpu_mask(1));
+        lru.insert(cpu_key(2), cpu_mask(2));
+        // Touch 1, so 2 becomes the least recently used.
+        assert!(lru.get(&cpu_key(1)).is_some());
+        lru.insert(cpu_key(3), cpu_mask(3));
+        assert_eq!(lengths(&lru), vec![1, 3]);
+        assert!(lru.get(&cpu_key(2)).is_none());
+    }
+
+    #[test]
+    fn lru_reinsert_does_not_duplicate() {
+        let mut lru = MaskLru::new(4);
+        lru.insert(cpu_key(1), cpu_mask(1));
+        lru.insert(cpu_key(2), cpu_mask(2));
+        lru.insert(cpu_key(1), cpu_mask(1));
+        assert_eq!(lengths(&lru), vec![2, 1]);
+    }
+
+    #[test]
+    fn lru_capacity_zero_stores_nothing() {
+        let mut lru = MaskLru::new(0);
+        lru.insert(cpu_key(3), cpu_mask(3));
+        assert!(lru.entries.is_empty());
+        assert!(lru.get(&cpu_key(3)).is_none());
+    }
+
+    #[test]
+    fn lru_lowering_capacity_evicts_at_once() {
+        let mut lru = MaskLru::new(4);
+        for len in 1..=4 {
+            lru.insert(cpu_key(len), cpu_mask(len));
+        }
+        lru.set_capacity(2);
+        assert_eq!(lengths(&lru), vec![3, 4]);
+        lru.set_capacity(0);
+        assert!(lru.entries.is_empty());
+    }
+
+    #[test]
+    fn lru_keys_distinguish_dtype() {
+        let mut lru = MaskLru::new(4);
+        lru.insert(cpu_key(3), cpu_mask(3));
+        assert!(lru.get(&(3, DeviceLocation::Cpu, DType::F64)).is_none());
+    }
+
+    // -- Per-forward masks --------------------------------------------------
+
+    /// Whether the process-wide causal cache holds a CPU `F32` mask of
+    /// length `seq_len`.
+    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    fn causal_cache_holds(seq_len: usize) -> bool {
+        lock_cache(&CAUSAL_MASK_CACHE)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|(key, _)| *key == cpu_key(seq_len))
+    }
+
+    #[test]
+    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    fn forward_masks_share_one_mask_across_layers() {
+        for use_cache in [true, false] {
+            let mut hooks = HookSpec::new();
+            if !use_cache {
+                hooks.without_mask_cache();
+            }
+            let masks = ForwardMasks::new(5, &hooks);
+            let first = masks.causal(&Device::Cpu, DType::F32).unwrap();
+            let second = masks.causal(&Device::Cpu, DType::F32).unwrap();
+            // Same storage: later layers reuse the held mask.
+            assert_eq!(first.id(), second.id(), "use_cache = {use_cache}");
+            let expected = build_causal_mask(5, &Device::Cpu, DType::F32).unwrap();
+            let held: Vec<f32> = first.flatten_all().unwrap().to_vec1().unwrap();
+            let fresh: Vec<f32> = expected.flatten_all().unwrap().to_vec1().unwrap();
+            assert_eq!(held, fresh, "use_cache = {use_cache}");
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    fn forward_masks_without_cache_leave_the_cache_untouched() {
+        // A length no other test uses, so no parallel test can insert it.
+        let seq_len = 977;
+        let mut hooks = HookSpec::new();
+        hooks.without_mask_cache();
+        let masks = ForwardMasks::new(seq_len, &hooks);
+        let mask = masks.causal(&Device::Cpu, DType::F32).unwrap();
+        assert_eq!(mask.dims(), &[1, 1, seq_len, seq_len]);
+        assert!(!causal_cache_holds(seq_len));
+    }
+
+    #[test]
+    #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
+    fn forward_masks_rebuild_for_another_dtype() {
+        let mut hooks = HookSpec::new();
+        hooks.without_mask_cache();
+        let masks = ForwardMasks::new(3, &hooks);
+        let f32_mask = masks.causal(&Device::Cpu, DType::F32).unwrap();
+        let f64_mask = masks.causal(&Device::Cpu, DType::F64).unwrap();
+        assert_eq!(f32_mask.dtype(), DType::F32);
+        assert_eq!(f64_mask.dtype(), DType::F64);
+        // The held mask is still the first one.
+        let again = masks.causal(&Device::Cpu, DType::F32).unwrap();
+        assert_eq!(again.id(), f32_mask.id());
+    }
+
+    #[test]
+    #[cfg(feature = "transformer")]
+    fn forward_masks_rebuild_for_another_window() {
+        let masks = ForwardMasks::new(4, &HookSpec::new());
+        let narrow = masks.sliding_window(1, &Device::Cpu, DType::F32).unwrap();
+        let wide = masks.sliding_window(3, &Device::Cpu, DType::F32).unwrap();
+        let expected = build_sliding_window_mask(4, 3, &Device::Cpu, DType::F32).unwrap();
+        let wide_values: Vec<f32> = wide.flatten_all().unwrap().to_vec1().unwrap();
+        let expected_values: Vec<f32> = expected.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(wide_values, expected_values);
+        // The held mask is still the first window's.
+        let again = masks.sliding_window(1, &Device::Cpu, DType::F32).unwrap();
+        assert_eq!(again.id(), narrow.id());
+    }
+
+    #[test]
+    #[cfg(feature = "transformer")]
+    fn sliding_window_mask_values() {
+        let mask = build_sliding_window_mask(4, 1, &Device::Cpu, DType::F32).unwrap();
+        let values: Vec<f32> = mask.flatten_all().unwrap().to_vec1().unwrap();
+        let neg = f32::NEG_INFINITY;
+        // Row i attends to j in [i - 1, i].
+        #[rustfmt::skip]
+        let expected = vec![
+            0.0, neg, neg, neg,
+            0.0, 0.0, neg, neg,
+            neg, 0.0, 0.0, neg,
+            neg, neg, 0.0, 0.0,
+        ];
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn capacity_setter_round_trips() {
+        // The only test that touches the process-wide capacity; it restores
+        // the default. Other tests only see more or fewer cache hits, never a
+        // different mask value.
+        set_mask_cache_capacity(3).unwrap();
+        assert_eq!(mask_cache_capacity().unwrap(), 3);
+        set_mask_cache_capacity(DEFAULT_MASK_CACHE_CAPACITY).unwrap();
+        assert_eq!(mask_cache_capacity().unwrap(), DEFAULT_MASK_CACHE_CAPACITY);
     }
 }
