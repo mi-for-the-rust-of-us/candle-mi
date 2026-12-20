@@ -117,6 +117,12 @@ for (one forward pass, all layers, honors the opt-out), that it is built per for
   an error here, so a config using a huge window as "no window" would have failed every forward.
   Any window of `seq_len - 1` or more gives the causal mask, so clamping changes no value, and
   `create_sliding_window_mask` clamps before forming its key, so such windows share one entry.
+- **Empty masks** (found by the CUDA bit-identity test, run after the PR was opened). On CUDA a
+  zero-element kernel launch is `CUDA_ERROR_INVALID_VALUE`, so `build_band_mask` failed at
+  `seq_len` 0, as the review had suspected. It now returns `Tensor::zeros` with no kernel launch
+  when `rows` or `cols` is 0. The old host builders failed there too, in every dtype but `F32`
+  (their `to_dtype`), so this is a fix, not only a non-regression. The test references are now
+  always built on the CPU, since their values do not depend on the device.
 - **Gates.** With `create_sliding_window_mask` and `ForwardMasks` public, nothing in the module
   is dead code in any lane: every `cfg(feature = ...)` gate PR #7 added there is gone, and the
   bit-identity sweep (sliding windows included) runs in every lane.

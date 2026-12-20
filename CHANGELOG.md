@@ -87,7 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   their device, from position vectors (two, three with a window). No value changes: the device
   builders match the old host builders bit for bit on CPU in `F32`, `F64`, `BF16` and `F16`, and a
   sliding window larger than the sequence still gives the causal mask (it is clamped to
-  `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`.
+  `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`. An empty mask
+  (`seq_len` 0) is now built without any kernel launch: on CUDA the old path failed there in every
+  dtype but `F32` (`CUDA_ERROR_INVALID_VALUE` from a zero-element `to_dtype`).
 - **`fused-attn` now depends on candle-fused-attn 0.5** (was 0.4; a 0.x minor, so `"0.4"` did not
   accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
   empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and

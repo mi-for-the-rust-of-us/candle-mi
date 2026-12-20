@@ -198,6 +198,11 @@ fn build_band_mask(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
+    // An empty mask has no values to compute, and a zero-element kernel
+    // launch is an invalid argument on CUDA (MEASURED: `CUDA_ERROR_INVALID_VALUE`).
+    if rows == 0 || cols == 0 {
+        return Ok(Tensor::zeros((1, 1, rows, cols), dtype, device)?);
+    }
     let queries = arange_u32(row_offset, rows, device)?
         .reshape((rows, 1))?
         .broadcast_as((rows, cols))?;
@@ -763,22 +768,25 @@ mod tests {
     // -- Device builders against the host builders they replaced ----------
     //
     // The host builders below are the pre-device implementations, verbatim
-    // (`Vec<f32>` built on the host, uploaded, converted to the target dtype).
-    // Every device builder must equal its reference bit for bit.
+    // (`Vec<f32>` built on the host, converted to the target dtype), always
+    // on the CPU: their values do not depend on the device, and on CUDA a
+    // zero-element `to_dtype` is an invalid kernel launch, so they could not
+    // build the empty reference there. Every device builder must equal its
+    // reference bit for bit.
 
     /// Host reference: the causal mask as built before the device builders.
-    fn host_causal(seq_len: usize, device: &Device, dtype: DType) -> Tensor {
+    fn host_causal(seq_len: usize, dtype: DType) -> Tensor {
         let mask: Vec<f32> = (0..seq_len)
             .flat_map(|i| (0..seq_len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
             .collect();
-        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), &Device::Cpu)
             .unwrap()
             .to_dtype(dtype)
             .unwrap()
     }
 
     /// Host reference: the sliding-window mask as built before.
-    fn host_sliding(seq_len: usize, window: usize, device: &Device, dtype: DType) -> Tensor {
+    fn host_sliding(seq_len: usize, window: usize, dtype: DType) -> Tensor {
         let mask: Vec<f32> = (0..seq_len)
             .flat_map(|i| {
                 (0..seq_len).map(move |j| {
@@ -790,7 +798,7 @@ mod tests {
                 })
             })
             .collect();
-        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), &Device::Cpu)
             .unwrap()
             .to_dtype(dtype)
             .unwrap()
@@ -801,7 +809,6 @@ mod tests {
         new_seq_len: usize,
         total_seq_len: usize,
         start_pos: usize,
-        device: &Device,
         dtype: DType,
     ) -> Tensor {
         let mask: Vec<f32> = (0..new_seq_len)
@@ -816,7 +823,7 @@ mod tests {
                 })
             })
             .collect();
-        Tensor::from_vec(mask, (1, 1, new_seq_len, total_seq_len), device)
+        Tensor::from_vec(mask, (1, 1, new_seq_len, total_seq_len), &Device::Cpu)
             .unwrap()
             .to_dtype(dtype)
             .unwrap()
@@ -832,8 +839,12 @@ mod tests {
     fn assert_same_mask(a: &Tensor, b: &Tensor, what: &str) {
         assert_eq!(a.dtype(), b.dtype(), "{what}: dtype");
         assert_eq!(a.dims(), b.dims(), "{what}: shape");
+        // Compared on the host: on CUDA a zero-element `to_dtype` is itself
+        // an invalid kernel launch.
         let bits = |t: &Tensor| -> Vec<u64> {
-            t.to_dtype(DType::F64)
+            t.to_device(&Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::F64)
                 .unwrap()
                 .flatten_all()
                 .unwrap()
@@ -852,12 +863,12 @@ mod tests {
             for seq_len in [0, 1, 2, 3, 7, 64, 977] {
                 let what = format!("causal L={seq_len} {dtype:?}");
                 let device_built = build_causal_mask(seq_len, device, dtype).unwrap();
-                assert_same_mask(&device_built, &host_causal(seq_len, device, dtype), &what);
+                assert_same_mask(&device_built, &host_causal(seq_len, dtype), &what);
                 for window in [0, 1, 2, 5, seq_len, seq_len + 3, usize::MAX] {
                     let what = format!("sliding L={seq_len} w={window} {dtype:?}");
                     let device_built =
                         build_sliding_window_mask(seq_len, window, device, dtype).unwrap();
-                    let reference = host_sliding(seq_len, window, device, dtype);
+                    let reference = host_sliding(seq_len, window, dtype);
                     assert_same_mask(&device_built, &reference, &what);
                 }
             }
@@ -867,7 +878,7 @@ mod tests {
                 let what = format!("generation {new_len}/{total}@{start} {dtype:?}");
                 let device_built =
                     create_generation_mask(new_len, total, start, device, dtype).unwrap();
-                let reference = host_generation(new_len, total, start, device, dtype);
+                let reference = host_generation(new_len, total, start, dtype);
                 assert_same_mask(&device_built, &reference, &what);
             }
         }
