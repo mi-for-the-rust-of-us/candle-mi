@@ -2,8 +2,8 @@
 > unreleased, ships with v0.2.4. **Confirmed on the reader** the same day (Closure, "The probe on
 > the fix"). Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
 > (`set_mask_cache_capacity`, `mask_cache_capacity`), `HookSpec::without_mask_cache()` keeps a
-> forward out of the cache, and the docs say so. **Ask 4 shipped the same day**, on branch
-> `mask-device-build` (`design/mask-device-build.md`), also for v0.2.4: masks are built on the
+> forward out of the cache, and the docs say so. **Ask 4 shipped the same day**, in PR #8
+> (branch `mask-device-build`, `design/mask-device-build.md`), also for v0.2.4: masks are built on the
 > device, the sliding-window mask has its own bounded cache, and `ForwardMasks` is exported for
 > custom backends. See the Closure below and `design/mask-cache-bound.md`.
 
