@@ -357,9 +357,9 @@ run the 2,000-row identity check against the saved `01b231f9` binary.
 On branch `mask-device-build` (`design/mask-device-build.md`), unreleased, ships with v0.2.4:
 
 - **Masks built on the device.** The causal, sliding-window and multi-token generation masks are
-  built by tensor kernels on their device (two `u32` position vectors, compared, then
+  built by tensor kernels on their device (`u32` position vectors, compared, then
   `where_cond`), the construction of candle's own `Tensor::tril2`. The host now builds only the
-  `rows + cols` positions, not the `L x L` matrix: at L = 2,600 that is 5,200 `u32` values
+  position vectors, not the `L x L` matrix: at L = 2,600 a causal mask needs 5,200 `u32` values
   instead of a 27 MB `f32` buffer per new mask. No value changes: the old host builders are kept
   as test references, and the device builders match them bit for bit on CPU in `f32`, `f64`,
   `bf16` and `f16`.

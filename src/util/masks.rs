@@ -175,10 +175,10 @@ fn cached_mask<K: PartialEq>(
 /// that is `j <= row_offset + i` and, when `window` is `Some(w)`,
 /// `row_offset + i <= j + w`; it is `-inf` everywhere else.
 ///
-/// The `rows x cols` matrix is built by device kernels (two `arange` position
+/// The `rows x cols` matrix is built by device kernels (`arange` position
 /// vectors, compared and selected with `where_cond`), not as a host buffer
-/// uploaded to the device: only the two position vectors, `rows + cols` `u32`
-/// values, are built on the host. The values are computed in `F32` and then
+/// uploaded to the device: only the position vectors are built on the host,
+/// `rows + cols` `u32` values (`rows + 2 * cols` with a window). The values are computed in `F32` and then
 /// converted to `dtype`, as the host builders this replaces did; `0.0` and
 /// `-inf` are exact in every floating dtype.
 ///
@@ -280,7 +280,9 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
 /// filling the cache (see [`create_sliding_window_mask`]).
 ///
 /// Position `i` attends to `j` when `j <= i` and `i - j <= window`; every
-/// other entry is `-inf`.
+/// other entry is `-inf`. Any `window` of `seq_len - 1` or more gives the
+/// causal mask, so the window is clamped to `seq_len` first: a configured
+/// window far larger than the sequence (up to `usize::MAX`) is not an error.
 ///
 /// # Shapes
 ///
@@ -288,7 +290,7 @@ pub fn build_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) -
 ///
 /// # Errors
 ///
-/// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
+/// Returns [`MIError::Config`] if `2 * seq_len` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 pub fn build_sliding_window_mask(
     seq_len: usize,
@@ -296,6 +298,7 @@ pub fn build_sliding_window_mask(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
+    let window = window.min(seq_len);
     build_band_mask(seq_len, seq_len, 0, Some(window), device, dtype)
 }
 
@@ -428,7 +431,7 @@ impl ForwardMasks {
     ///
     /// # Errors
     ///
-    /// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
+    /// Returns [`MIError::Config`] if `2 * seq_len` does not fit in `u32`.
     /// Returns [`MIError::Model`] if tensor creation fails.
     /// Returns [`MIError::Hook`] if the cache lock is poisoned.
     pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
@@ -559,7 +562,7 @@ pub fn create_bidirectional_mask(seq_len: usize, device: &Device, dtype: DType) 
 ///
 /// # Errors
 ///
-/// Returns [`MIError::Config`] if `seq_len + window` does not fit in `u32`.
+/// Returns [`MIError::Config`] if `2 * seq_len` does not fit in `u32`.
 /// Returns [`MIError::Model`] if tensor creation fails.
 /// Returns [`MIError::Hook`] if the cache lock is poisoned.
 pub fn create_sliding_window_mask(
@@ -568,6 +571,8 @@ pub fn create_sliding_window_mask(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
+    // Windows of `seq_len` or more give the same mask: one cache entry.
+    let window = window.min(seq_len);
     cached_mask(
         &SLIDING_WINDOW_MASK_CACHE,
         (seq_len, window, device.location(), dtype),
@@ -844,11 +849,11 @@ mod tests {
     /// Every device builder against its host reference on `device`.
     fn check_device_builders_match_host(device: &Device) {
         for dtype in DTYPES {
-            for seq_len in [1, 2, 3, 7, 64, 977] {
+            for seq_len in [0, 1, 2, 3, 7, 64, 977] {
                 let what = format!("causal L={seq_len} {dtype:?}");
                 let device_built = build_causal_mask(seq_len, device, dtype).unwrap();
                 assert_same_mask(&device_built, &host_causal(seq_len, device, dtype), &what);
-                for window in [0, 1, 2, 5, seq_len, seq_len + 3] {
+                for window in [0, 1, 2, 5, seq_len, seq_len + 3, usize::MAX] {
                     let what = format!("sliding L={seq_len} w={window} {dtype:?}");
                     let device_built =
                         build_sliding_window_mask(seq_len, window, device, dtype).unwrap();
@@ -1023,6 +1028,39 @@ mod tests {
         let mask = masks.causal(&Device::Cpu, DType::F32).unwrap();
         assert_eq!(mask.dims(), &[1, 1, seq_len, seq_len]);
         assert!(!causal_cache_holds(seq_len));
+    }
+
+    #[test]
+    fn forward_masks_sliding_window_honor_the_opt_out() {
+        // Lengths no other test uses, so no parallel test can insert them.
+        // The sliding cache holds at most 3 entries across the suite, so
+        // `capacity_setter_round_trips` (capacity 3) cannot evict 983.
+        let holds = |seq_len: usize| {
+            lock_cache(&SLIDING_WINDOW_MASK_CACHE)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|(key, _)| *key == (seq_len, 2, DeviceLocation::Cpu, DType::F32))
+        };
+        let mut hooks = HookSpec::new();
+        hooks.without_mask_cache();
+        let opted_out = ForwardMasks::new(979, &hooks);
+        opted_out
+            .sliding_window(2, &Device::Cpu, DType::F32)
+            .unwrap();
+        assert!(!holds(979));
+
+        let cached = ForwardMasks::new(983, &HookSpec::new());
+        cached.sliding_window(2, &Device::Cpu, DType::F32).unwrap();
+        assert!(holds(983));
+    }
+
+    #[test]
+    fn a_window_far_past_the_sequence_is_the_causal_mask() {
+        // A config may give a huge window as "no window"; it must not error.
+        let sliding = build_sliding_window_mask(6, usize::MAX, &Device::Cpu, DType::F32).unwrap();
+        let causal = build_causal_mask(6, &Device::Cpu, DType::F32).unwrap();
+        assert_same_mask(&sliding, &causal, "window usize::MAX");
     }
 
     #[test]

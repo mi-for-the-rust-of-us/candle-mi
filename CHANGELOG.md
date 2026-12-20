@@ -84,9 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`). The causal,
   sliding-window and multi-token generation masks were built as an `L x L` `f32` buffer on the
   host and uploaded (27 MB per new mask at L = 2,600); they are now built by tensor kernels on
-  their device, from two position vectors. No value changes: the device builders match the old
-  host builders bit for bit on CPU in `F32`, `F64`, `BF16` and `F16`. A position past `u32::MAX`
-  is now an `MIError::Config`.
+  their device, from position vectors (two, three with a window). No value changes: the device
+  builders match the old host builders bit for bit on CPU in `F32`, `F64`, `BF16` and `F16`, and a
+  sliding window larger than the sequence still gives the causal mask (it is clamped to
+  `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`.
 - **`fused-attn` now depends on candle-fused-attn 0.5** (was 0.4; a 0.x minor, so `"0.4"` did not
   accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
   empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and
