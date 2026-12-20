@@ -719,7 +719,7 @@ mod tests {
     use super::GenericTransformer;
     use crate::backend::MIBackend;
     use crate::config::TransformerConfig;
-    use crate::hooks::HookSpec;
+    use crate::hooks::{HookPoint, HookSpec, Intervention};
 
     /// A tiny Mistral config: every layer sliding-window with `window`, or
     /// plain causal attention when `window` is `None`.
@@ -791,5 +791,64 @@ mod tests {
         let a = causal.forward(&input, &HookSpec::new()).unwrap();
         let b = sliding.forward(&input, &HookSpec::new()).unwrap();
         assert_ne!(bits(a.output()), bits(b.output()));
+    }
+
+    /// A tiny Gemma 2 config: the same shape as `tiny_config`, with Gemma 2's
+    /// attention-logit soft-cap (50, as in the released checkpoints).
+    fn tiny_gemma2_config() -> TransformerConfig {
+        let json = serde_json::json!({
+            "model_type": "gemma2",
+            "hidden_size": 8,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "intermediate_size": 16,
+            "vocab_size": 16,
+            "attn_logit_softcapping": 50.0
+        });
+        TransformerConfig::from_hf_config(&json).unwrap()
+    }
+
+    /// A knockout at `AttnScores` is exact under Gemma 2's soft-cap: the
+    /// knocked-out edge's attention weight is `0.0`, not the `e^-50` left
+    /// when the cap turned the `-inf` into `-50`.
+    #[test]
+    fn knockout_is_exact_under_the_softcap() {
+        let config = tiny_gemma2_config();
+        assert_eq!(config.attn_logit_softcapping, Some(50.0));
+        let (query, key, seq_len) = (3, 0, 5);
+        let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &Device::Cpu).unwrap();
+        let model = load(config, &VarMap::new());
+
+        // `[1, 1, seq, seq]`: `-inf` on one edge, in every head.
+        let mut values = vec![0.0_f32; seq_len * seq_len];
+        // INDEX: `query < seq_len` and `key < seq_len`, so the index is in bounds.
+        values[query * seq_len + key] = f32::NEG_INFINITY;
+        let mask = Tensor::from_vec(values, (1, 1, seq_len, seq_len), &Device::Cpu).unwrap();
+
+        let mut hooks = HookSpec::new();
+        hooks.intervene(HookPoint::AttnScores(0), Intervention::Knockout(mask));
+        hooks.capture(HookPoint::AttnPattern(0));
+        let cache = model.forward(&input, &hooks).unwrap();
+        let pattern = cache.require(&HookPoint::AttnPattern(0)).unwrap();
+
+        let weights: Vec<f32> = pattern
+            .narrow(2, query, 1)
+            .unwrap()
+            .narrow(3, key, 1)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        assert_eq!(weights.len(), 2, "one weight per head");
+        for (head, weight) in weights.iter().enumerate() {
+            assert_eq!(
+                weight.to_bits(),
+                0.0_f32.to_bits(),
+                "head {head}: {weight:e}"
+            );
+        }
     }
 }
