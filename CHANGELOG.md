@@ -60,23 +60,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layer before: `MlpPre` is the MLP input and `MlpPost` its output. Fired by the new `plain`
   backend; the existing backends do not fire it yet.
 - **`Activation::Relu`**, `max(0, x)`, also wired into `GenericTransformer`'s MLP.
-- **Controls for the attention-mask cache** (`design/mask-cache-bound.md`).
-  `set_mask_cache_capacity(entries)` sets how many masks each cache keeps (default
-  `DEFAULT_MASK_CACHE_CAPACITY`, 8; `0` disables caching) and `mask_cache_capacity()` reads it.
-  `HookSpec::without_mask_cache()` keeps one forward pass out of the cache entirely, read back with
-  `HookSpec::uses_mask_cache()`; it is honored by `GenericTransformer`, `OthelloGpt` and
-  `PlainTransformer`, is not counted by `is_empty()`, and is carried by `extend()`. Memory only:
-  every output is bit-identical with and without it.
-- **`create_sliding_window_mask(seq_len, window, device, dtype)`, and a cache for sliding-window
-  masks** (`design/mask-device-build.md`). A third bounded cache beside the causal and
-  bidirectional ones, keyed by the window as well, under the same controls
-  (`set_mask_cache_capacity`, `clear_mask_caches`, `HookSpec::without_mask_cache`).
-  `GenericTransformer`'s sliding-window layers (Mistral, Gemma 2, ...) now reuse the mask across
-  forward passes instead of rebuilding it on every one.
-- **`ForwardMasks` is public.** The per-forward mask holder the built-in backbones use: one per
-  forward pass, a mask built on first use and shared by every layer, honoring
-  `HookSpec::without_mask_cache()`. A custom `MIBackend` can now honor the opt-out without
-  building its own masks.
+- **Attention masks: controls for their caches, a sliding-window cache, and `ForwardMasks`**
+  (`design/mask-cache-bound.md`, `design/mask-device-build.md`; the cache bound itself is under
+  Fixed, the device-side build under Changed). Memory and speed only: no mask value changes, so
+  every output is bit-identical.
+  - `set_mask_cache_capacity(entries)` sets how many masks each cache keeps (default
+    `DEFAULT_MASK_CACHE_CAPACITY`, 8; `0` disables caching); `mask_cache_capacity()` reads it.
+  - `HookSpec::without_mask_cache()` keeps one forward pass out of the caches entirely, read back
+    with `HookSpec::uses_mask_cache()`. It is not counted by `is_empty()` and is carried by
+    `extend()`.
+  - `create_sliding_window_mask(seq_len, window, device, dtype)`, with a third bounded cache keyed
+    by the window as well, under the same controls. `GenericTransformer`'s sliding-window layers
+    (Mistral, Gemma 2, ...) now reuse the mask across forward passes.
+  - `ForwardMasks`, now public: the per-forward holder the built-in backbones (`GenericTransformer`,
+    `OthelloGpt`, `PlainTransformer`) use. Each mask is built on first use, shared by every layer,
+    and honors `without_mask_cache()`, so a custom `MIBackend` can honor the opt-out without
+    building its own masks.
 
 ### Changed
 
@@ -85,11 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sliding-window and multi-token generation masks were built as an `L x L` `f32` buffer on the
   host and uploaded (27 MB per new mask at L = 2,600); they are now built by tensor kernels on
   their device, from position vectors (two, three with a window). No value changes: the device
-  builders match the old host builders bit for bit on CPU in `F32`, `F64`, `BF16` and `F16`, and a
-  sliding window larger than the sequence still gives the causal mask (it is clamped to
-  `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`. An empty mask
-  (`seq_len` 0) is now built without any kernel launch: on CUDA the old path failed there in every
-  dtype but `F32` (`CUDA_ERROR_INVALID_VALUE` from a zero-element `to_dtype`).
+  builders match the old host builders bit for bit on CPU and CUDA in `F32`, `F64`, `BF16` and
+  `F16`, and a sliding window larger than the sequence still gives the causal mask (it is clamped
+  to `seq_len`). A sequence past `u32::MAX` positions is now an `MIError::Config`.
 - **`fused-attn` now depends on candle-fused-attn 0.5** (was 0.4; a 0.x minor, so `"0.4"` did not
   accept it). Same two entry points, same signatures. 0.5.0 brings a driver-independent backward,
   empty-input handling, the hardware floor stated as compute capability 8.0, candle-core 0.11.1 and
@@ -117,9 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   paged on Windows (`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`). Each
   cache is now least-recently-used, bounded to 8 masks by default. A fixed-width caller (a trainer)
   is unaffected, and no mask value changes. `clear_mask_caches()` after every forward is no longer
-  needed. Each forward pass of the three backbones above also now holds its own masks and shares
-  them across its layers, so `GenericTransformer` builds its sliding-window mask once per pass
-  instead of once per sliding layer (same values).
+  needed. Each forward pass now holds its own masks and shares them across its layers
+  (`ForwardMasks`, under Added), so `GenericTransformer` builds its sliding-window mask once per
+  pass instead of once per sliding layer (same values).
+- **An empty attention mask (`seq_len` 0) failed on CUDA** in every dtype but `F32`, with
+  `CUDA_ERROR_INVALID_VALUE`: a zero-element kernel launch (the old builders' `to_dtype`) is an
+  invalid argument there. Empty masks are now built with no kernel launch.
 - **A `HuggingFace` config with `hidden_act: "relu"` ran with `SiLU`.** The activation parser fell
   through to its `SiLU` default for any string it did not know, `"relu"` included, so such a model
   computed the wrong activation with no warning. It now parses as `Activation::Relu`. (No model in
