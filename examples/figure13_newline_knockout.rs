@@ -90,14 +90,46 @@ const P4_B: &str = "The sun goes up, the sun goes down,\n\
                     Nobody knows or remembers when,\n";
 
 const PAIRS: &[Pair] = &[
-    Pair { name: "p1-a-to-b", donor_prompt: P1_A, recipient_prompt: P1_B },
-    Pair { name: "p1-b-to-a", donor_prompt: P1_B, recipient_prompt: P1_A },
-    Pair { name: "p2-a-to-b", donor_prompt: P2_A, recipient_prompt: P2_B },
-    Pair { name: "p2-b-to-a", donor_prompt: P2_B, recipient_prompt: P2_A },
-    Pair { name: "p3-a-to-b", donor_prompt: P3_A, recipient_prompt: P3_B },
-    Pair { name: "p3-b-to-a", donor_prompt: P3_B, recipient_prompt: P3_A },
-    Pair { name: "p4-a-to-b", donor_prompt: P4_A, recipient_prompt: P4_B },
-    Pair { name: "p4-b-to-a", donor_prompt: P4_B, recipient_prompt: P4_A },
+    Pair {
+        name: "p1-a-to-b",
+        donor_prompt: P1_A,
+        recipient_prompt: P1_B,
+    },
+    Pair {
+        name: "p1-b-to-a",
+        donor_prompt: P1_B,
+        recipient_prompt: P1_A,
+    },
+    Pair {
+        name: "p2-a-to-b",
+        donor_prompt: P2_A,
+        recipient_prompt: P2_B,
+    },
+    Pair {
+        name: "p2-b-to-a",
+        donor_prompt: P2_B,
+        recipient_prompt: P2_A,
+    },
+    Pair {
+        name: "p3-a-to-b",
+        donor_prompt: P3_A,
+        recipient_prompt: P3_B,
+    },
+    Pair {
+        name: "p3-b-to-a",
+        donor_prompt: P3_B,
+        recipient_prompt: P3_A,
+    },
+    Pair {
+        name: "p4-a-to-b",
+        donor_prompt: P4_A,
+        recipient_prompt: P4_B,
+    },
+    Pair {
+        name: "p4-b-to-a",
+        donor_prompt: P4_B,
+        recipient_prompt: P4_A,
+    },
 ];
 
 fn config_err(msg: String) -> candle_mi::MIError {
@@ -107,7 +139,10 @@ fn config_err(msg: String) -> candle_mi::MIError {
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
 #[derive(Parser, Debug)]
-#[command(name = "figure13_newline_knockout", about = "Which path carries the rhyme? (CLT-free)")]
+#[command(
+    name = "figure13_newline_knockout",
+    about = "Which path carries the rhyme? (CLT-free)"
+)]
 struct Args {
     /// Pair-direction preset, e.g. `p1-a-to-b` (recipient = the second member named).
     #[arg(long)]
@@ -291,7 +326,11 @@ fn run() -> candle_mi::Result<()> {
     for (fi, path) in args.lines.iter().enumerate() {
         let doc = read_json(path)?;
         if doc.get("pair").and_then(|v| v.as_str()) != Some(pair.name) {
-            return Err(config_err(format!("{} is not a {} file", path.display(), pair.name)));
+            return Err(config_err(format!(
+                "{} is not a {} file",
+                path.display(),
+                pair.name
+            )));
         }
         let base = doc["conditions"]
             .as_array()
@@ -300,9 +339,18 @@ fn run() -> candle_mi::Result<()> {
         let lines = base["sampled_lines"]
             .as_array()
             .ok_or_else(|| config_err(format!("{}: no sampled_lines", path.display())))?;
-        for (li, l) in lines.iter().enumerate().take(args.limit.unwrap_or(usize::MAX)) {
+        for (li, l) in lines
+            .iter()
+            .enumerate()
+            .take(args.limit.unwrap_or(usize::MAX))
+        {
             let s = l.as_str().unwrap_or_default();
-            let first = s.split('\n').next().unwrap_or_default().trim_end().to_owned();
+            let first = s
+                .split('\n')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned();
             rows.push((fi, li, first));
         }
     }
@@ -320,7 +368,9 @@ fn run() -> candle_mi::Result<()> {
             reason: reason.to_owned(),
         };
         if full.get(..prompt_tokens.len()) != Some(prompt_tokens.as_slice()) {
-            skipped.push(skip("the prompt does not tokenize as a prefix of prompt + line"));
+            skipped.push(skip(
+                "the prompt does not tokenize as a prefix of prompt + line",
+            ));
             continue;
         }
         let line_toks = &full[prompt_tokens.len()..];
@@ -350,7 +400,13 @@ fn run() -> candle_mi::Result<()> {
         let mut h0 = HookSpec::new();
         h0.capture_all((0..n_layers).map(HookPoint::AttnPattern));
         let c0_cache = model.forward(&ctx, &h0)?;
-        let c0 = readout(c0_cache.output(), context, spans.newline, &rec_ids, &don_ids)?;
+        let c0 = readout(
+            c0_cache.output(),
+            context,
+            spans.newline,
+            &rec_ids,
+            &don_ids,
+        )?;
         let census_queries = vec![first_q, first_q + (end_q - first_q) / 2, end_q];
         let census = census_of(&c0_cache, &census_queries, n_layers, n_heads, &spans)?;
 
@@ -378,8 +434,16 @@ fn run() -> candle_mi::Result<()> {
                 if gates.passed { "PASS" } else { "FAIL" }
             );
             if !gates.passed {
-                write_out(&args.output, &build_output(&args, pair, &spans, tokenizer, &device, n_layers, n_heads, &rec_ids, &don_ids, c5_run, &c5_reason, gates, results, skipped, t0))?;
-                return Err(config_err("a validation gate failed; see the output".into()));
+                write_out(
+                    &args.output,
+                    &build_output(
+                        &args, pair, &spans, tokenizer, &device, n_layers, n_heads, &rec_ids,
+                        &don_ids, c5_run, &c5_reason, gates, results, skipped, t0,
+                    ),
+                )?;
+                return Err(config_err(
+                    "a validation gate failed; see the output".into(),
+                ));
             }
         }
 
@@ -392,7 +456,10 @@ fn run() -> candle_mi::Result<()> {
             ("C4", spans.control.clone()),
         ] {
             let c = model.forward(&ctx, &ko(&keys)?)?;
-            conds.insert(name.to_owned(), readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?);
+            conds.insert(
+                name.to_owned(),
+                readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?,
+            );
         }
         if let Some(rows_d) = &donor_rows {
             let mut h5 = ko(&spans.producer)?;
@@ -400,12 +467,18 @@ fn run() -> candle_mi::Result<()> {
                 for &p in &spans.relay {
                     h5.intervene(
                         HookPoint::ResidPost(layer),
-                        Intervention::PatchAt { position: p, value: resid.narrow(1, p, 1)? },
+                        Intervention::PatchAt {
+                            position: p,
+                            value: resid.narrow(1, p, 1)?,
+                        },
                     );
                 }
             }
             let c = model.forward(&ctx, &h5)?;
-            conds.insert("C5".to_owned(), readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?);
+            conds.insert(
+                "C5".to_owned(),
+                readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?,
+            );
         }
 
         results.push(LineResult {
@@ -421,11 +494,19 @@ fn run() -> candle_mi::Result<()> {
             break;
         }
         if (ri + 1) % 60 == 0 {
-            eprintln!("  {} / {} lines, {:.0} s", ri + 1, rows.len(), t0.elapsed().as_secs_f64());
+            eprintln!(
+                "  {} / {} lines, {:.0} s",
+                ri + 1,
+                rows.len(),
+                t0.elapsed().as_secs_f64()
+            );
         }
     }
 
-    let out = build_output(&args, pair, &spans, tokenizer, &device, n_layers, n_heads, &rec_ids, &don_ids, c5_run, &c5_reason, gates, results, skipped, t0);
+    let out = build_output(
+        &args, pair, &spans, tokenizer, &device, n_layers, n_heads, &rec_ids, &don_ids, c5_run,
+        &c5_reason, gates, results, skipped, t0,
+    );
     eprintln!(
         "{}: {} lines read, {} skipped, {:.1} s",
         pair.name,
@@ -495,7 +576,9 @@ fn word_before(
     let mut j = end;
     while !has_letter(&text(j)) {
         punct.push(j);
-        j = j.checked_sub(1).ok_or_else(|| config_err("no word before the newline".into()))?;
+        j = j
+            .checked_sub(1)
+            .ok_or_else(|| config_err("no word before the newline".into()))?;
     }
     let mut word = vec![j];
     while !is_word_start(&text(j)) && j > 0 {
@@ -509,11 +592,18 @@ fn word_before(
 
 fn find_spans(tokenizer: &MITokenizer, tokens: &[u32]) -> candle_mi::Result<Spans> {
     let newlines: Vec<usize> = (0..tokens.len())
-        .filter(|&i| tokenizer.decode_token(tokens[i]).unwrap_or_default().contains('\n'))
+        .filter(|&i| {
+            tokenizer
+                .decode_token(tokens[i])
+                .unwrap_or_default()
+                .contains('\n')
+        })
         .collect();
     let nl = tokens.len() - 1;
     if newlines.len() < 3 || newlines.last() != Some(&nl) {
-        return Err(config_err(format!("expected three newlines ending the prompt, found {newlines:?}")));
+        return Err(config_err(format!(
+            "expected three newlines ending the prompt, found {newlines:?}"
+        )));
     }
     let nl2 = newlines[newlines.len() - 2];
     let (producer, punct) = word_before(tokenizer, tokens, nl - 1)?;
@@ -553,7 +643,10 @@ fn knockout_hooks(
     let mask = create_knockout_mask(&spec, n_heads, seq, device, dtype)?;
     let mut hooks = HookSpec::new();
     for layer in 0..n_layers {
-        hooks.intervene(HookPoint::AttnScores(layer), Intervention::Knockout(mask.clone()));
+        hooks.intervene(
+            HookPoint::AttnScores(layer),
+            Intervention::Knockout(mask.clone()),
+        );
     }
     Ok(hooks)
 }
@@ -569,7 +662,11 @@ fn readout(
     let lsm = candle_nn::ops::log_softmax(&logits.to_dtype(DType::F32)?, D::Minus1)?;
     let seq = context.len();
     let last: Vec<f32> = lsm.i((0, seq - 1))?.to_vec1()?;
-    let mass = |ids: &[u32]| ids.iter().map(|&i| f64::from(last[i as usize]).exp()).sum::<f64>();
+    let mass = |ids: &[u32]| {
+        ids.iter()
+            .map(|&i| f64::from(last[i as usize]).exp())
+            .sum::<f64>()
+    };
     // Tokens newline+1 .. seq-1 are the line's own, predicted from newline .. seq-2.
     let mut lp = 0.0;
     let mut n = 0.0;
@@ -614,7 +711,9 @@ fn census_of(
     for &q in queries {
         let (mut tq, mut pq, mut rq) = (Vec::new(), Vec::new(), Vec::new());
         for layer in 0..n_layers {
-            let pat = cache.require(&HookPoint::AttnPattern(layer))?.to_dtype(DType::F32)?;
+            let pat = cache
+                .require(&HookPoint::AttnPattern(layer))?
+                .to_dtype(DType::F32)?;
             let (mut tl, mut pl, mut rl) = (Vec::new(), Vec::new(), Vec::new());
             for h in 0..n_heads {
                 let row: Vec<f32> = pat.i((0, h, q))?.to_vec1()?;
@@ -636,7 +735,12 @@ fn census_of(
         pr_mass.push(pq);
         re_mass.push(rq);
     }
-    Ok(Census { queries: queries.to_vec(), top, pr_mass, re_mass })
+    Ok(Census {
+        queries: queries.to_vec(),
+        top,
+        pr_mass,
+        re_mass,
+    })
 }
 
 fn capture_resid(
@@ -684,7 +788,9 @@ fn run_gates(
     let c3 = model.forward(ctx, &h3)?;
     let mut max_w = 0.0_f64;
     for layer in 0..n_layers {
-        let pat = c3.require(&HookPoint::AttnPattern(layer))?.to_dtype(DType::F32)?;
+        let pat = c3
+            .require(&HookPoint::AttnPattern(layer))?
+            .to_dtype(DType::F32)?;
         for h in 0..n_heads {
             for &q in queries {
                 let row: Vec<f32> = pat.i((0, h, q))?.to_vec1()?;
@@ -701,7 +807,15 @@ fn run_gates(
     let cut_t = input(cut, device)?;
     let q = cut.len() - 1;
     let base = model.forward(&cut_t, &HookSpec::new())?;
-    let ko = knockout_hooks(n_layers, n_heads, cut.len(), &[q], &spans.producer, device, dtype)?;
+    let ko = knockout_hooks(
+        n_layers,
+        n_heads,
+        cut.len(),
+        &[q],
+        &spans.producer,
+        device,
+        dtype,
+    )?;
     let moved = model.forward(&cut_t, &ko)?;
     let kl = kl_last(base.output(), moved.output())?;
 
