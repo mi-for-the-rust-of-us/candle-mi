@@ -427,11 +427,13 @@ as captures and interventions.
 ### Attention Masks and the Mask Cache
 
 Attention masks are `[1, 1, seq_len, seq_len]`, so `4 * seq_len * seq_len`
-bytes in `F32` (27 MB at `seq_len` = 2600). Each forward pass of a built-in
-backbone builds its mask once and shares it across all its layers. Across
-forward passes, masks are kept in a process-wide cache that is **bounded**:
-the 8 most recently used masks of each kind (causal, bidirectional), so a
-loop whose sequence lengths vary holds at most 8 masks, not one per length.
+bytes in `F32` (27 MB at `seq_len` = 2600), built on their device by tensor
+kernels (no host buffer, no upload). Each forward pass builds its mask once
+and shares it across all its layers (`ForwardMasks`). Across forward passes,
+masks are kept in a process-wide cache that is **bounded**: the 8 most
+recently used masks of each kind (causal, sliding-window, bidirectional), so
+a loop whose sequence lengths vary holds at most 8 masks of each, not one per
+length.
 
 Three controls, none of which changes a value:
 
