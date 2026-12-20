@@ -132,8 +132,20 @@ const PAIRS: &[Pair] = &[
     },
 ];
 
-fn config_err(msg: String) -> candle_mi::MIError {
+const fn config_err(msg: String) -> candle_mi::MIError {
     candle_mi::MIError::Config(msg)
+}
+
+/// `v[i]`, or a configuration error naming the index.
+fn at<T: Copy>(v: &[T], i: usize) -> candle_mi::Result<T> {
+    v.get(i)
+        .copied()
+        .ok_or_else(|| config_err(format!("index {i} out of range ({} items)", v.len())))
+}
+
+/// A token id as an index (`usize::MAX`, which [`at`] rejects, if it does not fit).
+fn idx(id: u32) -> usize {
+    usize::try_from(id).unwrap_or(usize::MAX)
 }
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
@@ -209,6 +221,7 @@ struct Skipped {
 }
 
 #[derive(Serialize, Default)]
+#[allow(clippy::struct_excessive_bools)] // a JSON record of gate outcomes, one flag per gate
 struct Gates {
     capture_bitwise: bool,
     zero_mask_bitwise: bool,
@@ -332,12 +345,17 @@ fn run() -> candle_mi::Result<()> {
                 pair.name
             )));
         }
-        let base = doc["conditions"]
-            .as_array()
-            .and_then(|cs| cs.iter().find(|c| c["condition"] == "baseline"))
+        let base = doc
+            .get("conditions")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|cs| {
+                cs.iter()
+                    .find(|c| c.get("condition").and_then(|v| v.as_str()) == Some("baseline"))
+            })
             .ok_or_else(|| config_err(format!("{}: no baseline condition", path.display())))?;
-        let lines = base["sampled_lines"]
-            .as_array()
+        let lines = base
+            .get("sampled_lines")
+            .and_then(serde_json::Value::as_array)
             .ok_or_else(|| config_err(format!("{}: no sampled_lines", path.display())))?;
         for (li, l) in lines
             .iter()
@@ -373,7 +391,7 @@ fn run() -> candle_mi::Result<()> {
             ));
             continue;
         }
-        let line_toks = &full[prompt_tokens.len()..];
+        let line_toks = full.get(prompt_tokens.len()..).unwrap_or_default();
         if line_toks.is_empty() {
             skipped.push(skip("empty line"));
             continue;
@@ -386,7 +404,9 @@ fn run() -> candle_mi::Result<()> {
             skipped.push(skip("one-word line: no line-4 query before the end slot"));
             continue;
         }
-        let context = &full[..slot];
+        let context = full
+            .get(..slot)
+            .ok_or_else(|| config_err(format!("end slot {slot} beyond the line")))?;
         let queries: Vec<usize> = (first_q..=end_q).collect();
         let seq = context.len();
         let ctx = input(context, &device)?;
@@ -452,7 +472,7 @@ fn run() -> candle_mi::Result<()> {
         for (name, keys) in [
             ("C1", spans.producer.clone()),
             ("C2", spans.relay.clone()),
-            ("C3", pr_re.clone()),
+            ("C3", pr_re),
             ("C4", spans.control.clone()),
         ] {
             let c = model.forward(&ctx, &ko(&keys)?)?;
@@ -571,7 +591,12 @@ fn word_before(
     tokens: &[u32],
     end: usize,
 ) -> candle_mi::Result<(Vec<usize>, Vec<usize>)> {
-    let text = |i: usize| tokenizer.decode_token(tokens[i]).unwrap_or_default();
+    let text = |i: usize| {
+        tokens
+            .get(i)
+            .and_then(|&t| tokenizer.decode_token(t).ok())
+            .unwrap_or_default()
+    };
     let mut punct = Vec::new();
     let mut j = end;
     while !has_letter(&text(j)) {
@@ -593,8 +618,9 @@ fn word_before(
 fn find_spans(tokenizer: &MITokenizer, tokens: &[u32]) -> candle_mi::Result<Spans> {
     let newlines: Vec<usize> = (0..tokens.len())
         .filter(|&i| {
-            tokenizer
-                .decode_token(tokens[i])
+            tokens
+                .get(i)
+                .and_then(|&t| tokenizer.decode_token(t).ok())
                 .unwrap_or_default()
                 .contains('\n')
         })
@@ -605,11 +631,11 @@ fn find_spans(tokenizer: &MITokenizer, tokens: &[u32]) -> candle_mi::Result<Span
             "expected three newlines ending the prompt, found {newlines:?}"
         )));
     }
-    let nl2 = newlines[newlines.len() - 2];
+    let nl2 = at(&newlines, newlines.len() - 2)?;
     let (producer, punct) = word_before(tokenizer, tokens, nl - 1)?;
     let mut relay = punct;
     relay.push(nl);
-    let start = producer[0];
+    let start = at(&producer, 0)?;
     let control: Vec<usize> = (start.saturating_sub(producer.len())..start).collect();
     let (null, _) = word_before(tokenizer, tokens, nl2 - 1)?;
     Ok(Spans {
@@ -662,22 +688,22 @@ fn readout(
     let lsm = candle_nn::ops::log_softmax(&logits.to_dtype(DType::F32)?, D::Minus1)?;
     let seq = context.len();
     let last: Vec<f32> = lsm.i((0, seq - 1))?.to_vec1()?;
-    let mass = |ids: &[u32]| {
+    let mass = |ids: &[u32]| -> candle_mi::Result<f64> {
         ids.iter()
-            .map(|&i| f64::from(last[i as usize]).exp())
-            .sum::<f64>()
+            .map(|&i| at(&last, idx(i)).map(|x| f64::from(x).exp()))
+            .sum()
     };
     // Tokens newline+1 .. seq-1 are the line's own, predicted from newline .. seq-2.
     let mut lp = 0.0;
     let mut n = 0.0;
     for p in newline..seq - 1 {
         let row: Vec<f32> = lsm.i((0, p))?.to_vec1()?;
-        lp += f64::from(row[context[p + 1] as usize]);
+        lp += f64::from(at(&row, idx(at(context, p + 1)?))?);
         n += 1.0;
     }
     Ok(Readout {
-        m_rec: mass(rec_ids),
-        m_don: mass(don_ids),
+        m_rec: mass(rec_ids)?,
+        m_don: mass(don_ids)?,
         lp: if n > 0.0 { lp / n } else { 0.0 },
     })
 }
@@ -724,8 +750,20 @@ fn census_of(
                     .max_by(|a, b| a.1.total_cmp(b.1))
                     .map_or(0, |(i, _)| i);
                 tl.push(region(k, q, spans));
-                pl.push(spans.producer.iter().map(|&i| row[i]).sum());
-                rl.push(spans.relay.iter().map(|&i| row[i]).sum());
+                pl.push(
+                    spans
+                        .producer
+                        .iter()
+                        .map(|&i| at(&row, i))
+                        .sum::<candle_mi::Result<f32>>()?,
+                );
+                rl.push(
+                    spans
+                        .relay
+                        .iter()
+                        .map(|&i| at(&row, i))
+                        .sum::<candle_mi::Result<f32>>()?,
+                );
             }
             tq.push(tl);
             pq.push(pl);
@@ -795,7 +833,7 @@ fn run_gates(
             for &q in queries {
                 let row: Vec<f32> = pat.i((0, h, q))?.to_vec1()?;
                 for &k in pr_re {
-                    max_w = max_w.max(f64::from(row[k]));
+                    max_w = max_w.max(f64::from(at(&row, k)?));
                 }
             }
         }
@@ -803,7 +841,10 @@ fn run_gates(
 
     // Positive control: the prompt cut after the producer; knock the final
     // query's edges to the producer.
-    let cut = &prompt_tokens[..=*spans.producer.last().unwrap_or(&0)];
+    let producer_end = at(&spans.producer, spans.producer.len().saturating_sub(1))?;
+    let cut = prompt_tokens
+        .get(..=producer_end)
+        .ok_or_else(|| config_err("producer beyond the prompt".into()))?;
     let cut_t = input(cut, device)?;
     let q = cut.len() - 1;
     let base = model.forward(&cut_t, &HookSpec::new())?;
