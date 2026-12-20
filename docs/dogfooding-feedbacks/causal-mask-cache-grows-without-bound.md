@@ -1,5 +1,6 @@
-> **Status: IMPLEMENTED** (2026-12-20), on branch `mask-cache-bound`; unreleased, ships with
-> v0.2.4. Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
+> **Status: IMPLEMENTED** (2026-12-20), merged to `main` in PR #7 (merge commit `2d9d4da`);
+> unreleased, ships with v0.2.4. **Confirmed on the reader** the same day (Closure, "The probe on
+> the fix"). Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
 > (`set_mask_cache_capacity`, `mask_cache_capacity`), `HookSpec::without_mask_cache()` keeps a
 > forward out of the cache, and the docs say so. Ask 4 (masks built on the device, caching the
 > sliding-window mask) is deferred. See the Closure below and `design/mask-cache-bound.md`.
@@ -232,7 +233,7 @@ Ask 1 matters most: it is the only one that fixes the leak without the caller do
 
 ## Closure (December 20, 2026)
 
-What shipped, on branch `mask-cache-bound` (`design/mask-cache-bound.md`):
+What shipped, in PR #7 (`design/mask-cache-bound.md`; merged to `main` as `2d9d4da`):
 
 - **Ask 1, the bound.** Each mask cache (causal, bidirectional) is a least-recently-used cache of
   `DEFAULT_MASK_CACHE_CAPACITY` (8) masks. `set_mask_cache_capacity(entries)` changes it (`0`
@@ -260,5 +261,91 @@ the same monotonic pool growth over forwards of varying sizes. Calling it every 
 pre-fix probe is a third way to settle the hypothesis above, next to clearing the cache every N
 rows and reading the pool's used and reserved attributes.
 
-To confirm on the reader's side: the `--forward-only nohooks` probe on this branch, without
-`forget_masks()`, should stay near the model plus the 8 largest masks of set B.
+### The probe on the fix (December 20, 2026)
+
+**MEASURED.** The forward-only probe of "How to reproduce", rebuilt against PR #7, in three runs
+on the same build, each in a fresh process with the card idle: `me50_tunnel_s0 10 B_canon
+--limit 3000`, with (a) `--forward-only nohooks` (control: `forget_masks()` on),
+(b) `--forward-only nohooks --keep-masks` (`forget_masks()` skipped, so the bounded cache is all
+that limits the masks), (c) `--forward-only hooks --keep-masks`. All three exited 0 (blind,
+nothing written); SHARED stayed at 78 MiB and SPILL at `no` throughout.
+
+| Run | VRAM, flat from about row 1,000 | Before the fix, same rows |
+|---|---|---|
+| (a) control, `forget_masks()` | 845 MiB | 845 MiB (the workaround's run) |
+| (b) masks kept, bounded cache | **1,005 MiB**, no climb after | 0.7 to 11.0 GiB, still climbing |
+| (c) hooks, masks kept | **1.6 GiB**, no climb after | 1.1 to 7.6 GiB, still climbing |
+
+(b) sits 160 MiB over (a), under the bound predicted for 8 masks (8 x 26.9 MB, about 205 MiB).
+The excess of (c) over (b) is the captured attention patterns (at most 6 layers x 6 heads x
+2,591^2 x 4 B, about 0.97 GB per forward). The onset of "flat" is placed by time only (blind mode
+prints no row counter): about 18-21 s into each run. `hmn ps` samples (one every ~4 s; the call
+itself takes about a second), verbatim:
+
+```text
+(a) --forward-only nohooks, start 15:07:18, end 15:08:20
+15:07:19  32540  me50_read.exe                589 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:23  32540  me50_read.exe                685 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:27  32540  me50_read.exe                685 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:31  32540  me50_read.exe                685 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:35  32540  me50_read.exe                685 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:39  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:44  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:49  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:53  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:07:58  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:03  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:08  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:12  32540  me50_read.exe                845 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+
+(b) --forward-only nohooks --keep-masks, start 15:08:22, end 15:09:11
+15:08:24  27468  me50_read.exe                749 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:28  27468  me50_read.exe                813 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:32  27468  me50_read.exe                813 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:36  27468  me50_read.exe                813 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:40  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:44  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:48  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:52  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:08:56  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:00  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:04  27468  me50_read.exe                1005 MiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+
+(c) --forward-only hooks --keep-masks, start 15:09:12, end 15:10:00
+15:09:15  11300  me50_read.exe                1.1 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:19  11300  me50_read.exe                1.2 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:25  11300  me50_read.exe                1.3 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:30  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:34  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:38  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:42  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:46  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:50  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+15:09:53  11300  me50_read.exe                1.6 GiB  78 MiB  0    NVIDIA GeForce RTX 5060 Ti  no
+```
+
+**MEASURED, the unexplained ~40 %.** It does not appear once the cache is bounded: nothing creeps
+in (b) or (c). So it was tied to the unbounded cache, not to an independent leak. **HYPOTHESIS,
+how it was tied** (not measured): allocator granularity, or masks held for the process's life
+fragmenting CUDA's memory pool. Neither is worth measuring now that the trigger is gone.
+
+**Build.** A worktree `askesis-tunnel-maskprobe` (branch `mask-probe`, at `772955b`, the reading's
+source), with only the candle-mi pin moved to `04ddd67541321bb3522b3a3072f94e8447826579` and a
+`--keep-masks` flag added (uncommitted). Source md5 `41ae4e77b949ceca79bacea88b02a2dd`, binary md5
+`dfa87ff93dbf7eb26b06e689b4445ae1`, built in its own target directory; production's
+`target-tunnel` was not touched. The reading's binary is kept as
+`~/me50-boxes/me50_read_772955b_01b231f9.exe` (md5 `01b231f9`): the identity check after the
+re-pin compares against it or against the reading's records, not against `target-tunnel`, which
+was rebuilt the same day (md5 `264a921b`).
+
+**For the re-pin, use `cargo update -p candle-mi`, not `--recursive`.** From production's lockfile,
+the plain form changes exactly five packages: candle-mi; anamnesis 0.7.11 -> 0.7.13;
+hf-fetch-model 0.13.0 -> 0.14.2; rustls 0.23.46 -> 0.23.49; serde_json 1.0.151 -> 1.0.157. The
+compute stack stays as it was (candle-core `PCfVW` `53af69e`, cudarc 0.19.10, candle-fused-attn
+0.5.0). `--recursive` moved about 150 crates and the link then failed with `LNK2038`, a C runtime
+mismatch (`esaxx-rs` built with `/MT`, something else with `/MD`).
+
+**Next, on the reader's side:** re-pin production to `2d9d4da` (or the v0.2.4 release), replace
+`forget_masks()` with `hooks.without_mask_cache()` (with lengths that vary, the reader almost
+never hits the cache, so keeping no masks is the right setting, per call rather than global), and
+run the 2,000-row identity check against the saved `01b231f9` binary.

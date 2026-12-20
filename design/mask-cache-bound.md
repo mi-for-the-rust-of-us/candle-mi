@@ -1,8 +1,9 @@
 # Bound the attention-mask caches
 
-**Status:** Implemented (2026-12-20), on branch `mask-cache-bound`, commits `7302140` to
-`6009744` (the consistency pass, section 7); PR
-[#7](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/7). Answers
+**Status:** Implemented and merged (2026-12-20): PR
+[#7](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/7), commits `7302140` to `04ddd67`,
+merge commit `2d9d4da` on `main`. Confirmed on the askesis reader the same day: with the masks
+kept, VRAM levels off at 1,005 MiB where it used to reach 11.0 GiB (the note's Closure). Answers
 [`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`](../docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md),
 Asks 1, 2 and 3.
 **Module:** `src/util/masks.rs`, `src/hooks.rs`, and the three backbones that build masks
