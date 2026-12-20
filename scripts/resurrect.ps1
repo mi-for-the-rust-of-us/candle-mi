@@ -350,6 +350,16 @@ if ($Status) {
 }
 
 # --- Run path ---
+# Needs PowerShell 7 (`pwsh`). The run path pipes cargo through
+# `2>&1 | Tee-Object`, and Windows PowerShell 5.1 turns cargo's ordinary stderr
+# output (its "Compiling ..." lines) into a NativeCommandError that aborts the
+# run before any test starts. -Status and -List above run nothing, so they
+# stay usable from 5.1 (preflight.ps1 calls -Status at its end).
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host "resurrect.ps1 needs PowerShell 7: run it with 'pwsh -File ./scripts/resurrect.ps1 ...' (this is $($PSVersionTable.PSVersion))." -ForegroundColor Red
+    exit 1
+}
+
 Push-Location $repoRoot
 try {
     $partial = $false
