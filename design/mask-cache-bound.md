@@ -1,6 +1,7 @@
 # Bound the attention-mask caches
 
-**Status:** Planned (2026-12-20), on branch `mask-cache-bound`. Answers
+**Status:** Implemented (2026-12-20), on branch `mask-cache-bound`, commits `7302140` to the
+consistency pass (section 7). Answers
 [`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`](../docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md),
 Asks 1, 2 and 3.
 **Module:** `src/util/masks.rs`, `src/hooks.rs`, and the three backbones that build masks
@@ -95,3 +96,22 @@ carried by `extend()`.
 - The note's unexplained ~40 % of the growth (a hypothesis about CUDA's memory pool). Bounding the
   masks removes the trigger; `candle_mi::sync_and_trim_gpu` (`memory` + `cuda`) already exists
   for pool trimming and is a way to test that hypothesis.
+
+## 7. As implemented
+
+The design held. Three points the plan did not spell out:
+
+- **Feature gates.** `ForwardMasks` is compiled only with a backbone that uses it
+  (`transformer`, `diffusion` or `plain`), and its bidirectional and sliding-window parts only
+  with `transformer`; otherwise every other lane reports it as dead code.
+- **Every forward entry point holds one `ForwardMasks`**, including
+  `GenericTransformer::forward_recurrent`, whose loop passes all share it.
+- **A held mask is reused only for the same request.** Another device, dtype or sliding window
+  builds a fresh mask for that request (no forward does this today; it rules out a mismatched
+  mask by construction).
+
+The consistency pass was an independent review of the code diff against `CONVENTIONS.md` and the
+intent above. It found nothing to fix and five nits. Four were applied: a doc line rewrapped,
+the sliding-window mask keyed on its window, and two test-doc corrections plus a shared test
+config. One was declined: the reviewer asked for `pub(crate)` on items in the private `util`
+module, which `clippy::redundant_pub_crate` rejects.

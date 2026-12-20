@@ -721,9 +721,9 @@ mod tests {
     use crate::config::TransformerConfig;
     use crate::hooks::HookSpec;
 
-    /// A tiny Mistral (every layer sliding-window, window 2) with random
-    /// weights, or the same model with plain causal attention.
-    fn tiny_model(sliding_window: Option<usize>) -> GenericTransformer {
+    /// A tiny Mistral config: every layer sliding-window with `window`, or
+    /// plain causal attention when `window` is `None`.
+    fn tiny_config(window: Option<usize>) -> TransformerConfig {
         let mut json = serde_json::json!({
             "model_type": "mistral",
             "hidden_size": 8,
@@ -733,13 +733,17 @@ mod tests {
             "intermediate_size": 16,
             "vocab_size": 16
         });
-        if let Some(window) = sliding_window {
+        if let Some(window) = window {
             json["sliding_window"] = serde_json::json!(window);
         }
-        let config = TransformerConfig::from_hf_config(&json).unwrap();
+        TransformerConfig::from_hf_config(&json).unwrap()
+    }
+
+    /// A model of `config` whose weights come from `varmap`: random on first
+    /// use, shared by every model built from the same `varmap`.
+    fn load(config: TransformerConfig, varmap: &VarMap) -> GenericTransformer {
         let device = Device::Cpu;
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let vb = VarBuilder::from_varmap(varmap, DType::F32, &device);
         GenericTransformer::load(config, &device, DType::F32, vb).unwrap()
     }
 
@@ -761,7 +765,7 @@ mod tests {
     fn without_mask_cache_is_bit_identical() {
         let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &Device::Cpu).unwrap();
         for window in [None, Some(2)] {
-            let model = tiny_model(window);
+            let model = load(tiny_config(window), &VarMap::new());
             let cached = model.forward(&input, &HookSpec::new()).unwrap();
             let mut hooks = HookSpec::new();
             hooks.without_mask_cache();
@@ -774,31 +778,16 @@ mod tests {
         }
     }
 
-    /// The sliding window reaches the forward: with window 2 the logits differ
-    /// from plain causal attention on the same weights, so the test above
-    /// exercised the sliding path, not the causal one twice.
+    /// The sliding window reaches the forward: with window 2 over 5 positions
+    /// the logits differ from plain causal attention on the same weights, so
+    /// the test above exercised the sliding path, not the causal one twice.
     #[test]
     fn sliding_window_changes_the_logits() {
         let input = Tensor::new(&[[1u32, 2, 3, 4, 5]], &Device::Cpu).unwrap();
-        let varmap = VarMap::new();
-        let device = Device::Cpu;
-        let mut json = serde_json::json!({
-            "model_type": "mistral",
-            "hidden_size": 8,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "intermediate_size": 16,
-            "vocab_size": 16
-        });
-        let causal_config = TransformerConfig::from_hf_config(&json).unwrap();
-        json["sliding_window"] = serde_json::json!(1);
-        let sliding_config = TransformerConfig::from_hf_config(&json).unwrap();
         // One `VarMap`, so both models read the same weights.
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let causal = GenericTransformer::load(causal_config, &device, DType::F32, vb).unwrap();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let sliding = GenericTransformer::load(sliding_config, &device, DType::F32, vb).unwrap();
+        let varmap = VarMap::new();
+        let causal = load(tiny_config(None), &varmap);
+        let sliding = load(tiny_config(Some(2)), &varmap);
         let a = causal.forward(&input, &HookSpec::new()).unwrap();
         let b = sliding.forward(&input, &HookSpec::new()).unwrap();
         assert_ne!(bits(a.output()), bits(b.output()));

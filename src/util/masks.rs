@@ -222,12 +222,13 @@ pub fn build_sliding_window_mask(
 /// A backbone creates one per forward pass and asks it for a mask at each
 /// layer. The first request builds the mask, through the process-wide cache
 /// unless the forward's [`HookSpec`](crate::HookSpec) opted out
-/// ([`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache)); every later request returns the same
-/// tensor (an `Arc` bump). A pass that never asks (a fused attention path)
-/// builds nothing.
+/// ([`HookSpec::without_mask_cache`](crate::HookSpec::without_mask_cache));
+/// every later request returns the same tensor (an `Arc` bump). A pass that
+/// never asks (a fused attention path) builds nothing.
 ///
-/// A request with a different device or dtype from the held mask builds a
-/// fresh mask for that request rather than return a mismatched one.
+/// A request that differs from the held mask (another device or dtype, or for
+/// the sliding-window mask another window) builds a fresh mask for that
+/// request rather than return a mismatched one.
 #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
 #[derive(Debug)]
 pub struct ForwardMasks {
@@ -243,6 +244,9 @@ pub struct ForwardMasks {
     /// The sliding-window mask, once built (never globally cached).
     #[cfg(feature = "transformer")]
     sliding_window: std::cell::OnceCell<Tensor>,
+    /// The window the held sliding-window mask was built for.
+    #[cfg(feature = "transformer")]
+    window: std::cell::OnceCell<usize>,
 }
 
 #[cfg(any(feature = "transformer", feature = "diffusion", feature = "plain"))]
@@ -259,6 +263,8 @@ impl ForwardMasks {
             bidirectional: std::cell::OnceCell::new(),
             #[cfg(feature = "transformer")]
             sliding_window: std::cell::OnceCell::new(),
+            #[cfg(feature = "transformer")]
+            window: std::cell::OnceCell::new(),
         }
     }
 
@@ -308,7 +314,7 @@ impl ForwardMasks {
     /// The sliding-window causal mask of this pass (see
     /// `build_sliding_window_mask`). Never globally cached; built once per
     /// pass. A model has one window, so one held mask serves every sliding
-    /// layer.
+    /// layer; a request for another window builds a fresh mask instead.
     ///
     /// # Shapes
     ///
@@ -320,9 +326,11 @@ impl ForwardMasks {
     #[cfg(feature = "transformer")]
     pub fn sliding_window(&self, window: usize, device: &Device, dtype: DType) -> Result<Tensor> {
         let seq_len = self.seq_len;
-        held(&self.sliding_window, device, dtype, || {
-            build_sliding_window_mask(seq_len, window, device, dtype)
-        })
+        let build = || build_sliding_window_mask(seq_len, window, device, dtype);
+        if *self.window.get_or_init(|| window) != window {
+            return build();
+        }
+        held(&self.sliding_window, device, dtype, build)
     }
 }
 
@@ -737,6 +745,21 @@ mod tests {
         // The held mask is still the first one.
         let again = masks.causal(&Device::Cpu, DType::F32).unwrap();
         assert_eq!(again.id(), f32_mask.id());
+    }
+
+    #[test]
+    #[cfg(feature = "transformer")]
+    fn forward_masks_rebuild_for_another_window() {
+        let masks = ForwardMasks::new(4, &HookSpec::new());
+        let narrow = masks.sliding_window(1, &Device::Cpu, DType::F32).unwrap();
+        let wide = masks.sliding_window(3, &Device::Cpu, DType::F32).unwrap();
+        let expected = build_sliding_window_mask(4, 3, &Device::Cpu, DType::F32).unwrap();
+        let wide_values: Vec<f32> = wide.flatten_all().unwrap().to_vec1().unwrap();
+        let expected_values: Vec<f32> = expected.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(wide_values, expected_values);
+        // The held mask is still the first window's.
+        let again = masks.sliding_window(1, &Device::Cpu, DType::F32).unwrap();
+        assert_eq!(again.id(), narrow.id());
     }
 
     #[test]
