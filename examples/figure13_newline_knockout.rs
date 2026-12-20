@@ -35,8 +35,9 @@
 //! **Gates** (the specification's "Validation before any science"): capture and
 //! an all-zero knockout leave the logits bit-identical; a knocked-out edge has a
 //! post-softmax weight of exactly 0 (Gemma 2 soft-caps its scores: the cap must
-//! come before the knockout, which the `AttnScores` hook ordering guarantees in
-//! this tree); a positive control moves the next-token distribution. CPU against
+//! come before the knockout, which candle-mi guarantees from v0.2.4 on, where
+//! the soft-cap runs before the `AttnScores` hook); a positive control moves the
+//! next-token distribution. CPU against
 //! GPU is a second build of this example compared downstream.
 
 #![allow(clippy::doc_markdown)]

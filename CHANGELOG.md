@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layer before: `MlpPre` is the MLP input and `MlpPost` its output. Fired by the new `plain`
   backend; the existing backends do not fire it yet.
 - **`Activation::Relu`**, `max(0, x)`, also wired into `GenericTransformer`'s MLP.
+- **`figure13_newline_knockout` example**: newline attention knockout, the causal follow-up to
+  `figure13_newline_patch`. Which path carries a poem's rhyme to the end of line 4, the producer
+  word read directly or a relay through the line-3 newline? Attention-edge knockouts from every
+  line-4 query (every layer and head), teacher-forced, rhyme mass read at the end slot. Its
+  validation gate "a knocked-out edge weighs exactly 0" is what found the Gemma 2 soft-cap order
+  fixed below. Run for the "Planning or Improvisation?" study (askesis), 2026-12-20.
 - **Attention masks: controls for their caches, a sliding-window cache, and `ForwardMasks`**
   (`design/mask-cache-bound.md`, `design/mask-device-build.md`; the cache bound itself is under
   Fixed, the device-side build under Changed). Memory and speed only: no mask value changes, so
