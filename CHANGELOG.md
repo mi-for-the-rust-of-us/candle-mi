@@ -74,6 +74,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on the download path (`hf-fetch-model`, `hf-hub`, `hf-xet`), so every HTTPS connection it makes
   gets the new order, and the floor reaches whoever depends on candle-mi. The lockfile moves
   `hf-fetch-model` and `rustls` only; no API change, no MSRV change.
+- **`hf-fetch-model` 0.14.1 -> 0.14.2 and `anamnesis` 0.7.11 -> 0.7.13, in lockstep.**
+  hf-fetch-model 0.14.2 requires anamnesis ^0.7.13, so candle-mi's own requirement moves with it
+  and the tree keeps a single anamnesis. anamnesis 0.7.13 reads GGUF files holding ternary
+  `PTQ1_0` tensors. hf-fetch-model 0.14.2 checks on the wire that every download connection
+  offers post-quantum key exchange first, and its MSRV moves to 1.95, which candle-mi already
+  requires. No API change, no MSRV change.
 
 ### Fixed
 

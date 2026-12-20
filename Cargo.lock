@@ -39,12 +39,11 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "anamnesis"
-version = "0.7.11"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02c039cf2cf8c296b5ff561222dec8d603b85ffb176822966996a31256fa9d06"
+checksum = "87d6c9c97bc33eae8a8b78a4d7d94cb0a43a3ab1e190d79dc5bb0ae2b04196ff"
 dependencies = [
  "flate2",
- "float8",
  "half",
  "memmap2",
  "safetensors 0.8.0",
@@ -1544,9 +1543,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hf-fetch-model"
-version = "0.14.1"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba6cd1a885a7f7b8c6b8ab72f3196da748cbbed0810b6ef2a3f10fae5f122f64"
+checksum = "1740582e02c97d3aa2d48d799dc9cbe83231e043810f37d54cee5996a178508d"
 dependencies = [
  "anamnesis",
  "dirs 7.0.0",
