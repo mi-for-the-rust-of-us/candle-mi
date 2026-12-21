@@ -64,7 +64,10 @@ candle-fused-attn = { version = "0.5", optional = true }
 # C++ against the static C runtime (`/MT`), only for training Unigram tokenizers,
 # which candle-mi never does, and from `cudaforge` 0.1.8 on candle's CUDA kernels
 # are built against the dynamic one (`/MD`), so on Windows a fresh resolve with
-# `cuda` failed to link (`LNK2038` on `RuntimeLibrary`). Do not add it back. The
+# `cuda` failed to link (`LNK2038` on `RuntimeLibrary`). Do not add it back.
+# `esaxx-rs` itself stays in the tree (`tokenizers` depends on it
+# unconditionally); without `esaxx_fast` it is pure Rust and compiles no C++,
+# which is why its `Cargo.lock` entry has no `cc` dependency. The
 # dev tree stays on a single active `windows-sys` (0.61.2) — see the v0.1.18
 # windows-sys dedup.
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
