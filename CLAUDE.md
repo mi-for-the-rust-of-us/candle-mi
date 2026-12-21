@@ -39,6 +39,8 @@ Preflight is **tiered** — CI runs an MSRV (`1.95`) + `stable` matrix, and the 
 
 **Every cargo lane builds our own `Cargo.lock`, which is not what a new user gets.** `scripts/msrv-probe.ps1` (run by every unfiltered preflight and by CI's `msrv-probe` job, weekly canary included) builds a fresh resolve of candle-mi, without our lockfile, on the MSRV toolchain. It exists because two dependencies that declare no `rust-version` raised the real floor invisibly to every lane: `candle-core` 0.11.1 (1.94) and `hf-xet` >= 1.7 via `sysinfo` 0.39 (1.95), found 2026-11-22. When it fails, the MSRV has to move (or the offending release be avoided); it is never a flake.
 
+**Nothing else ever links the CUDA build.** Every lane is `--no-default-features`, CI has no CUDA toolkit, and the MSRV probe only runs `cargo check`. `scripts/cuda-link-probe.ps1` (every unfiltered preflight, local only) builds and links a fresh resolve of candle-mi with its default features, `cuda` included, on stable; it skips itself off Windows or without `nvcc`, and never touches the GPU. It exists because `cudaforge` 0.1.8 moved candle's CUDA kernels to the dynamic C runtime while `tokenizers`' `esaxx_fast` compiled C++ against the static one: every fresh Windows resolve failed with `LNK2038` while our lockfile (cudaforge 0.1.6) stayed green, found 2026-12-21 by a downstream re-pin and fixed in v0.2.4. A red probe names the `LNK` codes; it is never a flake either.
+
 ## Releasing
 
 Cutting a release (a `vMAJOR.MINOR.PATCH` tag → crates.io publish):

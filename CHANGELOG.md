@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (line 2 sees only BOS and itself), and `C6ref`, an unhooked forward on BOS and line 2 alone.
   Pair mode is unchanged (its regression run reproduces the registered readouts). Merged from
   askesis's branch with its commits kept, so the paper's citation of `1c54fc1` resolves.
+- **A CUDA link probe** (`scripts/cuda-link-probe.ps1`, run by every unfiltered preflight): builds
+  and links a fresh resolve of candle-mi with its default features, `cuda` included, on Windows. No
+  lane and no CI job links the CUDA build, which is how v0.2.4's `LNK2038` (`cudaforge` 0.1.8
+  against `esaxx_fast`) reached users while every local build stayed green. Checked both ways: it
+  links on this tree and fails with `LNK2038` on one with `esaxx_fast` put back. Local only, CPU
+  and `nvcc`; skips itself off Windows or without `nvcc`.
 
 ## [0.2.4] - 2026-12-21
 

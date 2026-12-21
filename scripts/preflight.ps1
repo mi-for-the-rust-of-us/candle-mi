@@ -368,6 +368,12 @@ if (-not $filtered) {
     # Every lane below builds our Cargo.lock; this builds what a new user gets
     # (a fresh resolve) on the MSRV. Mirrors ci.yml's `msrv-probe` job.
     Invoke-Step "MSRV probe: fresh resolve built on $Msrv" { & (Join-Path $PSScriptRoot 'msrv-probe.ps1') }
+    # The same fresh resolve with `cuda` (a default feature), LINKED: no lane and
+    # no CI job ever links the CUDA build, and a C-runtime clash in a fresh
+    # resolve (cudaforge 0.1.8 vs esaxx_fast, 2026-12-21) broke every new Windows
+    # user while our lockfile stayed green. Local only (CI has no CUDA toolkit);
+    # skips itself off Windows or without nvcc. CPU and nvcc, never the GPU.
+    Invoke-Step "CUDA link probe: fresh resolve with cuda, linked" { & (Join-Path $PSScriptRoot 'cuda-link-probe.ps1') }
 }
 else {
     Write-Host "Filtered run: skipping toolchain freshening and the hf-fetch-model bump." -ForegroundColor Yellow
