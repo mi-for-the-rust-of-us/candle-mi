@@ -1,8 +1,8 @@
 # Gemma 2: the soft-cap before the `AttnScores` hook, so a knockout is exact
 
-**Status:** Implemented (2026-12-20), on branch `gemma2-knockout-softcap`, PR
-[#9](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/9), not yet merged; see section 7.
-Ships with v0.2.4.
+**Status:** Implemented and merged (2026-12-20): PR
+[#9](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/9), merge commit `6f317fd` on `main`;
+released in v0.2.4 (2026-12-21). See section 7.
 **Module:** `src/transformer/attention.rs`.
 
 ## 1. Problem

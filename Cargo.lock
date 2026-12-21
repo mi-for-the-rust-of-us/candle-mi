@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "candle-mi"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anamnesis",
  "anyhow",

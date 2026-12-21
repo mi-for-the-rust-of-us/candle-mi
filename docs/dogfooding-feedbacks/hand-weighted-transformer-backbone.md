@@ -1,4 +1,4 @@
-> **Status: IMPLEMENTED on `main`, unreleased** (2026-11-22, commits `22d56b0` to `edd6964`), from
+> **Status: IMPLEMENTED, released in v0.2.4** (2026-12-21; on `main` since 2026-11-22, commits `22d56b0` to `edd6964`), from
 > the causal-links line of askesis (canvas leg). Design: `design/plain-transformer.md`, reviewed three
 > times by the askesis side before code. Ask 1 shipped as **the second option the report offered, a
 > separate backbone**: `PlainTransformer` behind a new `plain` feature, with every component

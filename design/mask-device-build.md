@@ -2,7 +2,7 @@
 
 **Status:** Implemented and merged (2026-12-20): PR
 [#8](https://github.com/mi-for-the-rust-of-us/candle-mi/pull/8), merge commit `816654e` on `main`;
-unreleased, ships with v0.2.4. See section 7. Follows
+released in v0.2.4 (2026-12-21). See section 7. Follows
 [`design/mask-cache-bound.md`](mask-cache-bound.md) (PR #7), section 6, and Ask 4 of
 [`docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md`](../docs/dogfooding-feedbacks/causal-mask-cache-grows-without-bound.md).
 **Module:** `src/util/masks.rs`, re-exports in `src/lib.rs`.

@@ -1,5 +1,5 @@
 > **Status: IMPLEMENTED** (2026-12-20), merged to `main` in PR #7 (merge commit `2d9d4da`);
-> unreleased, ships with v0.2.4. **Confirmed on the reader** the same day (Closure, "The probe on
+> released in v0.2.4 (2026-12-21). **Confirmed on the reader** the same day (Closure, "The probe on
 > the fix"). Asks 1-3 shipped: each mask cache is a least-recently-used cache of 8 masks
 > (`set_mask_cache_capacity`, `mask_cache_capacity`), `HookSpec::without_mask_cache()` keeps a
 > forward out of the cache, and the docs say so. **Ask 4 shipped the same day**, merged in PR #8
@@ -345,7 +345,10 @@ the plain form changes exactly five packages: candle-mi; anamnesis 0.7.11 -> 0.7
 hf-fetch-model 0.13.0 -> 0.14.2; rustls 0.23.46 -> 0.23.49; serde_json 1.0.151 -> 1.0.157. The
 compute stack stays as it was (candle-core `PCfVW` `53af69e`, cudarc 0.19.10, candle-fused-attn
 0.5.0). `--recursive` moved about 150 crates and the link then failed with `LNK2038`, a C runtime
-mismatch (`esaxx-rs` built with `/MT`, something else with `/MD`).
+mismatch (`esaxx-rs` built with `/MT`, something else with `/MD`). Cause found 2026-12-21: the
+update moved `cudaforge` to 0.1.8, which builds candle's CUDA kernels with `/MD`; candle-mi
+v0.2.4 no longer enables `tokenizers`' `esaxx_fast`, so the `/MT` object is gone (CHANGELOG,
+0.2.4, Fixed).
 
 **Next, on the reader's side:** re-pin production to `2d9d4da` (or the v0.2.4 release), replace
 `forget_masks()` with `hooks.without_mask_cache()` (with lengths that vary, the reader almost
@@ -354,7 +357,7 @@ run the 2,000-row identity check against the saved `01b231f9` binary.
 
 ### Ask 4, shipped (December 20, 2026)
 
-Merged in PR #8 (`816654e`; `design/mask-device-build.md`), unreleased, ships with v0.2.4:
+Merged in PR #8 (`816654e`; `design/mask-device-build.md`), released in v0.2.4 (2026-12-21):
 
 - **Masks built on the device.** The causal, sliding-window and multi-token generation masks are
   built by tensor kernels on their device (`u32` position vectors, compared, then
