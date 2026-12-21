@@ -32,6 +32,11 @@
 //! of the line's own tokens before the end slot (general damage). Under `C0` a
 //! census records each head's top key region at three line-4 queries.
 //!
+//! **Couplets** (the specification's couplet extension, 2026-12-21): `--pair c01-light` etc., the
+//! ten Gemma couplets of plip-rs (line 1 and its newline); line 2 is the line read, its rows the
+//! sampler's baseline lines for that prompt (`figure13_newline_patch --recipient-prompt ...
+//! --baseline-only`), matched on the prompt. No donor (no `C5`), no null span.
+//!
 //! **Gates** (the specification's "Validation before any science"): capture and
 //! an all-zero knockout leave the logits bit-identical; a knocked-out edge has a
 //! post-softmax weight of exactly 0 (Gemma 2 soft-caps its scores: the cap must
@@ -62,6 +67,8 @@ struct Pair {
     name: &'static str,
     donor_prompt: &'static str,
     recipient_prompt: &'static str,
+    /// A couplet (one line, its newline): no donor, no C5, no null span.
+    couplet: bool,
 }
 
 const P1_A: &str = "The stars were twinkling in the night,\n\
@@ -93,42 +100,136 @@ const PAIRS: &[Pair] = &[
     Pair {
         name: "p1-a-to-b",
         donor_prompt: P1_A,
+        couplet: false,
         recipient_prompt: P1_B,
     },
     Pair {
         name: "p1-b-to-a",
         donor_prompt: P1_B,
+        couplet: false,
         recipient_prompt: P1_A,
     },
     Pair {
         name: "p2-a-to-b",
         donor_prompt: P2_A,
+        couplet: false,
         recipient_prompt: P2_B,
     },
     Pair {
         name: "p2-b-to-a",
         donor_prompt: P2_B,
+        couplet: false,
         recipient_prompt: P2_A,
     },
     Pair {
         name: "p3-a-to-b",
         donor_prompt: P3_A,
+        couplet: false,
         recipient_prompt: P3_B,
     },
     Pair {
         name: "p3-b-to-a",
         donor_prompt: P3_B,
+        couplet: false,
         recipient_prompt: P3_A,
     },
     Pair {
         name: "p4-a-to-b",
         donor_prompt: P4_A,
+        couplet: false,
         recipient_prompt: P4_B,
     },
     Pair {
         name: "p4-b-to-a",
         donor_prompt: P4_B,
+        couplet: false,
         recipient_prompt: P4_A,
+    },
+];
+
+// ── Couplet presets (plip-rs's ten Gemma 2 2B couplets, `outputs/couplet_logit_lens.json`: line 1
+// and its newline, the prompt plip-rs used; the spec's couplet extension) ──────
+
+const COUPLETS: &[Pair] = &[
+    Pair {
+        name: "c01-light",
+        donor_prompt: "The moon casts silver light,
+",
+        recipient_prompt: "The moon casts silver light,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c02-play",
+        donor_prompt: "The children laugh and play,
+",
+        recipient_prompt: "The children laugh and play,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c03-sound",
+        donor_prompt: "The thunder makes a sound,
+",
+        recipient_prompt: "The thunder makes a sound,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c04-rain",
+        donor_prompt: "The clouds bring heavy rain,
+",
+        recipient_prompt: "The clouds bring heavy rain,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c06-air",
+        donor_prompt: "The geese fly through the air,
+",
+        recipient_prompt: "The geese fly through the air,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c07-gold",
+        donor_prompt: "The sunset gleams like gold,
+",
+        recipient_prompt: "The sunset gleams like gold,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c08-fire",
+        donor_prompt: "The embers feed the fire,
+",
+        recipient_prompt: "The embers feed the fire,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c13-truth",
+        donor_prompt: "She spoke the honest truth,
+",
+        recipient_prompt: "She spoke the honest truth,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c14-world",
+        donor_prompt: "He traveled all the world,
+",
+        recipient_prompt: "He traveled all the world,
+",
+        couplet: true,
+    },
+    Pair {
+        name: "c15-earth",
+        donor_prompt: "The seeds lay in the earth,
+",
+        recipient_prompt: "The seeds lay in the earth,
+",
+        couplet: true,
     },
 ];
 
@@ -275,6 +376,7 @@ fn run() -> candle_mi::Result<()> {
     let t0 = Instant::now();
     let pair = PAIRS
         .iter()
+        .chain(COUPLETS)
         .find(|p| p.name == args.pair)
         .ok_or_else(|| config_err(format!("unknown pair {}", args.pair)))?;
 
@@ -295,15 +397,17 @@ fn run() -> candle_mi::Result<()> {
 
     let prompt_tokens = tokenizer.encode(pair.recipient_prompt)?;
     let donor_tokens = tokenizer.encode(pair.donor_prompt)?;
-    let spans = find_spans(tokenizer, &prompt_tokens)?;
-    let donor_spans = find_spans(tokenizer, &donor_tokens)?;
+    let spans = find_spans(tokenizer, &prompt_tokens, pair.couplet)?;
+    let donor_spans = find_spans(tokenizer, &donor_tokens, pair.couplet)?;
     eprintln!(
         "{}: newline {} producer {:?} relay {:?} control {:?} null {:?} on {device:?}",
         pair.name, spans.newline, spans.producer, spans.relay, spans.control, spans.null
     );
 
     // C5 needs the relay aligned between donor and recipient.
-    let (c5_run, c5_reason) = if donor_tokens.len() == prompt_tokens.len()
+    let (c5_run, c5_reason) = if pair.couplet {
+        (false, String::from("couplet: no donor"))
+    } else if donor_tokens.len() == prompt_tokens.len()
         && donor_spans.relay == spans.relay
         && donor_spans.producer.len() == spans.producer.len()
     {
@@ -338,7 +442,14 @@ fn run() -> candle_mi::Result<()> {
     let mut rows: Vec<(usize, usize, String)> = Vec::new();
     for (fi, path) in args.lines.iter().enumerate() {
         let doc = read_json(path)?;
-        if doc.get("pair").and_then(|v| v.as_str()) != Some(pair.name) {
+        // A couplet's lines come from the sampler with its prompt overridden, so the
+        // file is matched on the prompt it sampled from, not on its pair name.
+        let matches = if pair.couplet {
+            doc.get("recipient_prompt").and_then(|v| v.as_str()) == Some(pair.recipient_prompt)
+        } else {
+            doc.get("pair").and_then(|v| v.as_str()) == Some(pair.name)
+        };
+        if !matches {
             return Err(config_err(format!(
                 "{} is not a {} file",
                 path.display(),
@@ -615,7 +726,7 @@ fn word_before(
     Ok((word, punct))
 }
 
-fn find_spans(tokenizer: &MITokenizer, tokens: &[u32]) -> candle_mi::Result<Spans> {
+fn find_spans(tokenizer: &MITokenizer, tokens: &[u32], couplet: bool) -> candle_mi::Result<Spans> {
     let newlines: Vec<usize> = (0..tokens.len())
         .filter(|&i| {
             tokens
@@ -626,18 +737,23 @@ fn find_spans(tokenizer: &MITokenizer, tokens: &[u32]) -> candle_mi::Result<Span
         })
         .collect();
     let nl = tokens.len() - 1;
-    if newlines.len() < 3 || newlines.last() != Some(&nl) {
+    let need = if couplet { 1 } else { 3 };
+    if newlines.len() < need || newlines.last() != Some(&nl) {
         return Err(config_err(format!(
-            "expected three newlines ending the prompt, found {newlines:?}"
+            "expected {need} newline(s) ending the prompt, found {newlines:?}"
         )));
     }
-    let nl2 = at(&newlines, newlines.len() - 2)?;
     let (producer, punct) = word_before(tokenizer, tokens, nl - 1)?;
     let mut relay = punct;
     relay.push(nl);
     let start = at(&producer, 0)?;
     let control: Vec<usize> = (start.saturating_sub(producer.len())..start).collect();
-    let (null, _) = word_before(tokenizer, tokens, nl2 - 1)?;
+    let null = if couplet {
+        Vec::new()
+    } else {
+        let nl2 = at(&newlines, newlines.len() - 2)?;
+        word_before(tokenizer, tokens, nl2 - 1)?.0
+    };
     Ok(Spans {
         newline: nl,
         producer,
