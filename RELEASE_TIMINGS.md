@@ -107,6 +107,7 @@ vulnerable to anything that starts mid-run.
 | 0.1.24 | 2026-09-02 | AMD Ryzen 9 5950X (16/32) | rustc 1.98.0 | RTX 5060 Ti 16 GiB | +0.3% / +0.1% (3.13s → 3.14s; 3.01s → 3.01s, two 10-run samples) | +11.1% / +7.8% (32.14ms → 35.69ms; 33.43ms → 36.05ms, two 10-run samples) | 2.6% / 5.3% / 92.2% (GPU); degenerate on CPU |
 | 0.2.0 | 2026-09-21 | AMD Ryzen 9 5950X (16/32) | rustc 1.98.0 | RTX 5060 Ti 16 GiB | +1.3% (3.04s → 3.08s, 10 runs) | +8.0% (33.12ms → 35.77ms, 10 runs) | 2.6% / 5.2% / 92.2% (GPU); degenerate on CPU by construction (see note above); CPU diagnostic not cleanly measured this run |
 | 0.2.3 | 2026-11-22 | AMD Ryzen 9 5950X (16/32) | rustc 1.100.0 | RTX 5060 Ti 16 GiB | +0.9% (363.89ms → 367.08ms, 10 runs) | +9.6% (14.31ms → 15.69ms, 10 runs) | 1.1% / 2.9% / 95.9% (GPU, delta 319.06us over 100 runs); CPU half skipped (`-- --skip _cpu`, as recommended above) |
+| 0.2.4 | 2026-12-21 | AMD Ryzen 9 5950X (16/32) | rustc 1.100.1 | RTX 5060 Ti 16 GiB | -4.1% / +0.7% (369.01ms → 353.82ms; 357.69ms → 360.25ms, two 10-run samples) | +15.7% / +8.1% (14.12ms → 16.34ms; 14.20ms → 15.35ms, two 10-run samples) | no measurable delta to attribute (GPU: empty 15.14ms, full 15.03ms over 100 runs; A 3.27us, C 8.52us); CPU half skipped (`-- --skip _cpu`) |
 
 CPU overhead is within noise (negative, i.e. "full capture" measured
 *faster* than "no hooks" — expected at ~3s/forward where hook bookkeeping is
@@ -220,3 +221,16 @@ CPU half would be roughly 1,105 x 0.36 s, about 7 minutes rather than 57. It is
 still skipped, for the reason given above: on CPU its attribution is degenerate
 by construction, and the speedup does not change that (the ~12 us of host-side
 work is still about 0.003% of a 364 ms forward).
+
+**0.2.4 refresh: two samples, because the first one looked like a regression.**
+Run because the release builds the attention masks on the device and changes the
+`AttnScores` hook order on Gemma 2 (this bench's model is Llama 3.2, which has no
+soft-cap, so only the masks are on its path). The first CUDA sample read +15.7%,
+above the "roughly 8 to 11 percent" band of the 0.1.24 note; a second sample on the
+same build, a minute later, read +8.1%. The diagnostic settles it: over 100 runs its
+GPU delta is 0.00 ns (full capture 15.03 ms against 15.14 ms empty), so there is no
+overhead left to attribute, and its section A (3.27 us) and C (8.52 us) host costs
+match every earlier row. The headline column is a coarse tripwire, as noted above;
+a single 10-run sample can leave the band without anything having changed. The
+diagnostic's process again stayed in CUDA teardown after `test result: ok`, and
+resisted a direct kill; stopping its parent `cargo` processes released it.
