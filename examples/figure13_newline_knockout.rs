@@ -35,7 +35,9 @@
 //! **Couplets** (the specification's couplet extension, 2026-12-21): `--pair c01-light` etc., the
 //! ten Gemma couplets of plip-rs (line 1 and its newline); line 2 is the line read, its rows the
 //! sampler's baseline lines for that prompt (`figure13_newline_patch --recipient-prompt ...
-//! --baseline-only`), matched on the prompt. No donor (no `C5`), no null span.
+//! --baseline-only`), matched on the prompt. No donor (no `C5`), no null span. `C6` (couplets only):
+//! `C3` plus every other line-1 token, BOS excepted (line 2 sees only BOS and itself).
+//! `C6ref`: an unhooked forward on BOS + line 2 alone (descriptive).
 //!
 //! **Gates** (the specification's "Validation before any science"): capture and
 //! an all-zero knockout leave the logits bit-identical; a knocked-out edge has a
@@ -590,6 +592,25 @@ fn run() -> candle_mi::Result<()> {
             conds.insert(
                 name.to_owned(),
                 readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?,
+            );
+        }
+        // C6 (couplets only, the spec's C6 amendment): C3 plus line 1's other tokens, so line 2
+        // sees only BOS and itself.
+        if pair.couplet {
+            let line1: Vec<usize> = (1..=spans.newline).collect();
+            let c = model.forward(&ctx, &ko(&line1)?)?;
+            conds.insert(
+                "C6".to_owned(),
+                readout(c.output(), context, spans.newline, &rec_ids, &don_ids)?,
+            );
+            // C6ref (descriptive): an unhooked forward on BOS + line 2 alone, the clean
+            // reference for C6 (does the knockout make out-of-distribution artifacts?).
+            let mut alone = vec![at(context, 0)?];
+            alone.extend_from_slice(context.get(spans.newline + 1..).unwrap_or_default());
+            let c = model.forward(&input(&alone, &device)?, &HookSpec::new())?;
+            conds.insert(
+                "C6ref".to_owned(),
+                readout(c.output(), &alone, 0, &rec_ids, &don_ids)?,
             );
         }
         if let Some(rows_d) = &donor_rows {
