@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`figure13_newline_knockout`: a couplet mode.** `--pair c01-light` and its siblings run the
+  knockout on the ten Gemma 2 couplets of plip-rs (line 1 and its newline; line 2 is the line
+  read, from the sampler's baseline lines for that prompt). No donor, so no `C5`, and no null
+  span. Two conditions only couplets have: `C6`, `C3` plus every other line-1 token except BOS
+  (line 2 sees only BOS and itself), and `C6ref`, an unhooked forward on BOS and line 2 alone.
+  Pair mode is unchanged (its regression run reproduces the registered readouts). Merged from
+  askesis's branch with its commits kept, so the paper's citation of `1c54fc1` resolves.
+
 ## [0.2.4] - 2026-12-21
 
 ### Added
