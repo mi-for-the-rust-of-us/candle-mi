@@ -59,10 +59,15 @@ candle-fused-attn = { version = "0.5", optional = true }
 # moves with candle's, as 0.21 -> 0.22 did in v0.1.19. `default-features
 # = false` drops the `progressbar` feature (tokenizers' training progress bars,
 # which candle-mi never uses — its download bars are hf-fetch-model's indicatif
-# 0.18); `onig` (Oniguruma regex — tokenization parity) and `esaxx_fast` are the
-# other two default features, kept unchanged. The dev tree stays on a single
-# active `windows-sys` (0.61.2) — see the v0.1.18 windows-sys dedup.
-tokenizers = { version = "0.23", default-features = false, features = ["onig", "esaxx_fast"] }
+# 0.18); `onig` (Oniguruma regex — tokenization parity) is kept. The third
+# default feature, `esaxx_fast`, is dropped too (v0.2.4): it compiles `esaxx-rs`'s
+# C++ against the static C runtime (`/MT`), only for training Unigram tokenizers,
+# which candle-mi never does, and from `cudaforge` 0.1.8 on candle's CUDA kernels
+# are built against the dynamic one (`/MD`), so on Windows a fresh resolve with
+# `cuda` failed to link (`LNK2038` on `RuntimeLibrary`). Do not add it back. The
+# dev tree stays on a single active `windows-sys` (0.61.2) — see the v0.1.18
+# windows-sys dedup.
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

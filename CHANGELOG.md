@@ -134,6 +134,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **An empty attention mask (`seq_len` 0) failed on CUDA** in every dtype but `F32`, with
   `CUDA_ERROR_INVALID_VALUE`: a zero-element kernel launch (the old builders' `to_dtype`) is an
   invalid argument there. Empty masks are now built with no kernel launch.
+- **On Windows, a fresh build with `cuda` (a default feature) failed to link** once `cudaforge` 0.1.8
+  was out (found by askesis's re-pin). `cudaforge` 0.1.8 builds candle's CUDA kernels against the
+  dynamic C runtime (`/MD`), while the `esaxx_fast` feature that candle-mi enabled on `tokenizers`
+  compiles `esaxx-rs`'s C++ against the static one (`/MT`): `LNK2038` on `RuntimeLibrary`, then
+  `LNK1319`. candle-mi no longer enables `esaxx_fast`. It only speeds up training a Unigram
+  tokenizer, which candle-mi never does, and `tokenizers` falls back to its pure-Rust version
+  without it. Reproduced and fixed on a copy of the tree with only `cudaforge` moved to 0.1.8: the
+  link failed, then succeeded. Earlier releases are affected the same way on a fresh resolve; a
+  lockfile holding `cudaforge` at 0.1.6 avoids it.
 - **A `HuggingFace` config with `hidden_act: "relu"` ran with `SiLU`.** The activation parser fell
   through to its `SiLU` default for any string it did not know, `"relu"` included, so such a model
   computed the wrong activation with no warning. It now parses as `Activation::Relu`. (No model in
